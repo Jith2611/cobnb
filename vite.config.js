@@ -41,6 +41,16 @@ export default defineConfig({
   plugins: [react(), paymentReturnPlugin()],
   server: {
     proxy: {
+      '/fiuu-webhook': {
+        target: 'https://member.cobnb.com.my',
+        changeOrigin: true,
+        secure: false,
+        agent: httpsAgent,
+        headers: {
+          Connection: 'close',
+        },
+        configure: handleProxyError,
+      },
       '/zoho-api': {
         target: 'https://creator.zoho.com',
         changeOrigin: true,

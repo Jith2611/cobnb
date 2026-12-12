@@ -193,8 +193,26 @@ const BookingConfirmation = () => {
                   <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: '12px' }}>Phone</span>
                   <strong style={{ color: 'var(--color-text-main)' }}>{guest.phone}</strong>
                 </div>
+                {guest.country && (
+                  <div>
+                    <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: '12px' }}>Country</span>
+                    <strong style={{ color: 'var(--color-text-main)' }}>{guest.country}</strong>
+                  </div>
+                )}
               </div>
             </div>
+
+            {/* Tourism Tax Info if applicable */}
+            {parseFloat(bookingPayload?.tourismTaxAmount || 0) > 0 && (
+              <div style={{ background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.25)', borderRadius: '12px', padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+                <span style={{ color: '#d97706', fontWeight: 600, fontSize: '13px' }}>
+                  Tourism Tax (TTx - Non-Malaysian)
+                </span>
+                <span style={{ color: '#d97706', fontWeight: 700, fontSize: '13px' }}>
+                  + MYR {parseFloat(bookingPayload.tourismTaxAmount).toFixed(2)}
+                </span>
+              </div>
+            )}
 
             {/* Promo Info if applied */}
             {bookingPayload?.appliedPromo && (

@@ -987,51 +987,59 @@ const HotelAvailability = () => {
           <form onSubmit={checkAvailability} style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'flex-end' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 155px' }}>
               <label style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Check-in</label>
-              <input
-                type="date"
-                name="check_in_date"
-                min={getTodayYMD()}
-                value={searchParams.check_in_date}
-                onChange={handleInputChange}
-                onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
-                style={{
-                  padding: '10px 14px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-bg-main)',
-                  color: 'var(--color-text-main)',
-                  outline: 'none',
-                  width: '100%',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontFamily: 'inherit'
-                }}
-                required
-              />
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <input
+                  type="date"
+                  name="check_in_date"
+                  className="cobnb-date-input"
+                  min={getTodayYMD()}
+                  value={searchParams.check_in_date}
+                  onChange={handleInputChange}
+                  onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
+                  style={{
+                    padding: '10px 38px 10px 14px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg-main)',
+                    color: 'var(--color-text-main)',
+                    outline: 'none',
+                    width: '100%',
+                    cursor: 'pointer',
+                    fontSize: '14px',
+                    fontFamily: 'inherit'
+                  }}
+                  required
+                />
+                <Calendar size={16} style={{ position: 'absolute', right: '12px', color: 'var(--color-text-main)', opacity: 0.7, pointerEvents: 'none', zIndex: 1 }} />
+              </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 155px' }}>
               <label style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Check-out</label>
-              <input
-                type="date"
-                name="check_out_date"
-                min={addDaysToDateString(searchParams.check_in_date, 1)}
-                value={searchParams.check_out_date}
-                onChange={handleInputChange}
-                onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
-                style={{
-                  padding: '10px 14px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-bg-main)',
-                  color: 'var(--color-text-main)',
-                  outline: 'none',
-                  width: '100%',
-                  cursor: 'pointer',
-                  fontSize: '14px',
-                  fontFamily: 'inherit'
-                }}
-                required
-              />
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <input
+                  type="date"
+                  name="check_out_date"
+                  className="cobnb-date-input"
+                  min={addDaysToDateString(searchParams.check_in_date, 1)}
+                  value={searchParams.check_out_date}
+                  onChange={handleInputChange}
+                  onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
+                  style={{
+                    padding: '10px 38px 10px 14px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg-main)',
+                    color: 'var(--color-text-main)',
+                    outline: 'none',
+                    width: '100%',
+                    cursor: 'pointer',
+                    fontSize: '14px',
+                    fontFamily: 'inherit'
+                  }}
+                  required
+                />
+                <Calendar size={16} style={{ position: 'absolute', right: '12px', color: 'var(--color-text-main)', opacity: 0.7, pointerEvents: 'none', zIndex: 1 }} />
+              </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 90px' }}>
               <label style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Adults</label>
@@ -1591,22 +1599,21 @@ const HotelAvailability = () => {
           100% { background-position: 200% 0; }
         }
         input[type="date"] {
-          color-scheme: light dark;
+          color-scheme: light !important;
         }
         [data-theme='dark'] input[type="date"] {
           color-scheme: dark !important;
         }
-        input[type="date"]::-webkit-calendar-picker-indicator {
+        .cobnb-date-input::-webkit-calendar-picker-indicator {
+          position: absolute;
+          right: 0;
+          top: 0;
+          bottom: 0;
+          width: 40px;
+          height: 100%;
+          opacity: 0 !important;
           cursor: pointer;
-          opacity: 0.85;
-          transition: opacity 0.2s;
-        }
-        input[type="date"]::-webkit-calendar-picker-indicator:hover {
-          opacity: 1;
-        }
-        [data-theme='dark'] input[type="date"]::-webkit-calendar-picker-indicator {
-          filter: brightness(0) invert(1) !important;
-          opacity: 0.95 !important;
+          z-index: 2;
         }
       `}} />
     </div>

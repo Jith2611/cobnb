@@ -1,10 +1,81 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { ArrowLeft, Check, Moon, User, Lock, CreditCard, Tag, ShieldCheck, ChevronRight, Info, Sparkles, AlertCircle } from 'lucide-react';
+import axios from 'axios';
+import { ArrowLeft, Check, Moon, User, Lock, CreditCard, Tag, ShieldCheck, ChevronRight, Info, Sparkles, AlertCircle, Globe } from 'lucide-react';
 import { getData } from '../../../utility/LocalStorageService';
 import zohoAxios from '../../../utility/axiosInstance';
 import { md5 } from '../../../utility/md5';
 import { COUNTRY_CODES, POPULAR_COUNTRY_ISOS } from '../../../constants/countryCodes';
+import { FIUU_WEBHOOK_URL, FIUU_API_BASE } from '../../../constants/appconstant';
+import { calculateNightCount, buildEzeeRoomDetails } from '../../../utility/ezeeBookingHelper';
+
+// Validation helpers for Tourism Tax identity check
+const isLeapYear = (year) => (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+
+export const validateMalaysianIC = (icStr) => {
+  if (!icStr || !icStr.trim()) {
+    return { valid: false, message: 'Malaysian IC (MyKad) number is required for Tourism Tax exemption.' };
+  }
+  const clean = String(icStr).replace(/[^0-9]/g, '');
+  if (clean.length !== 12) {
+    return { valid: false, message: 'Malaysian IC must be exactly 12 digits (YYMMDD-PB-###G).' };
+  }
+
+  const yyStr = clean.slice(0, 2);
+  const mmStr = clean.slice(2, 4);
+  const ddStr = clean.slice(4, 6);
+  const pb = clean.slice(6, 8);
+  const g = parseInt(clean.slice(11, 12), 10);
+
+  const mm = parseInt(mmStr, 10);
+  const dd = parseInt(ddStr, 10);
+  const yy = parseInt(yyStr, 10);
+
+  if (mm < 1 || mm > 12) {
+    return { valid: false, message: `Invalid birth month "${mmStr}" in IC. Digits 3-4 must be 01 to 12.` };
+  }
+
+  const fullYear = yy <= 26 ? 2000 + yy : 1900 + yy;
+
+  let maxDays = 31;
+  if (mm === 2) {
+    maxDays = isLeapYear(fullYear) ? 29 : 28;
+  } else if ([4, 6, 9, 11].includes(mm)) {
+    maxDays = 30;
+  }
+
+  if (dd < 1 || dd > maxDays) {
+    return { valid: false, message: `Invalid birth day "${ddStr}" for month ${mmStr} in IC. Must be 01 to ${maxDays}.` };
+  }
+
+  if (pb === '00') {
+    return { valid: false, message: 'Invalid place of birth code (PB) in IC.' };
+  }
+
+  const gender = g % 2 !== 0 ? 'Male' : 'Female';
+  return { valid: true, clean, gender, birthDate: `${fullYear}-${mmStr}-${ddStr}` };
+};
+
+export const validatePassportNumber = (passportStr) => {
+  if (!passportStr || !passportStr.trim()) {
+    return { valid: false, message: 'Passport number is required for foreign guest verification.' };
+  }
+  const clean = String(passportStr).trim().toUpperCase();
+  if (clean.length < 6 || clean.length > 15) {
+    return { valid: false, message: 'Passport number must be between 6 and 15 alphanumeric characters.' };
+  }
+  if (!/^[A-Z0-9]+$/.test(clean)) {
+    return { valid: false, message: 'Passport number can only contain letters and numbers.' };
+  }
+  return { valid: true, clean };
+};
+
+export const formatMalaysianIC = (val) => {
+  const digits = String(val).replace(/[^0-9]/g, '').slice(0, 12);
+  if (digits.length <= 6) return digits;
+  if (digits.length <= 8) return `${digits.slice(0, 6)}-${digits.slice(6)}`;
+  return `${digits.slice(0, 6)}-${digits.slice(6, 8)}-${digits.slice(8)}`;
+};
 
 const HotelCheckout = () => {
   const location = useLocation();
@@ -30,6 +101,7 @@ const HotelCheckout = () => {
     email: '',
     countryCode: '+60',
     countryIso: 'MY',
+    countryName: 'Malaysia',
     termsAccepted: false
   });
 
@@ -38,6 +110,12 @@ const HotelCheckout = () => {
   const [isApplying, setIsApplying] = useState(false);
   const [promoError, setPromoError] = useState(null);
   const [appliedPromoData, setAppliedPromoData] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Identity Verification for Tourism Tax (strictly in memory, not stored in database or S3)
+  const [idNumber, setIdNumber] = useState('');
+  const [idError, setIdError] = useState('');
+  const [idTouched, setIdTouched] = useState(false);
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
@@ -68,6 +146,7 @@ const HotelCheckout = () => {
         // Extract country code if present
         let countryCode = '+60';
         let countryIso = 'MY';
+        let countryName = 'Malaysia';
         let mobile = rawPhone;
         if (typeof rawPhone === 'string') {
           const trimmedPhone = rawPhone.trim();
@@ -77,6 +156,7 @@ const HotelCheckout = () => {
           if (matchedCountry) {
             countryCode = matchedCountry.code;
             countryIso = matchedCountry.iso;
+            countryName = matchedCountry.name;
             mobile = trimmedPhone.slice(matchedCountry.code.length).trim();
           } else if (trimmedPhone.startsWith('+')) {
             const match = trimmedPhone.match(/^(\+\d{1,4})(.*)$/);
@@ -84,7 +164,10 @@ const HotelCheckout = () => {
               countryCode = match[1];
               mobile = match[2].trim();
               const found = COUNTRY_CODES.find(c => c.code === match[1]);
-              if (found) countryIso = found.iso;
+              if (found) {
+                countryIso = found.iso;
+                countryName = found.name;
+              }
             }
           }
         }
@@ -99,6 +182,7 @@ const HotelCheckout = () => {
           if (matchedByCountry) {
             countryIso = matchedByCountry.iso;
             countryCode = matchedByCountry.code;
+            countryName = matchedByCountry.name;
           }
         }
 
@@ -110,6 +194,7 @@ const HotelCheckout = () => {
           email: email || prev.email,
           countryCode: countryCode,
           countryIso: countryIso,
+          countryName: countryName,
           mobile: mobile || prev.mobile
         }));
       }
@@ -118,16 +203,29 @@ const HotelCheckout = () => {
     }
   };
 
-  const handleCountryCodeChange = (e) => {
+  const handleCountryChange = (e) => {
     const selectedIso = e.target.value;
     const country = COUNTRY_CODES.find(c => c.iso === selectedIso);
     if (country) {
       setFormData(prev => ({
         ...prev,
         countryIso: country.iso,
+        countryName: country.name,
         countryCode: country.code
       }));
+      // Reset identification input & error when switching country
+      setIdNumber('');
+      setIdError('');
+      setIdTouched(false);
     }
+  };
+
+  const handlePhoneDialCodeChange = (e) => {
+    const code = e.target.value;
+    setFormData(prev => ({
+      ...prev,
+      countryCode: code
+    }));
   };
 
   const handleInputChange = (e) => {
@@ -141,9 +239,42 @@ const HotelCheckout = () => {
   // Base pricing calculations
   const price = room?.room_rates_info?.totalprice_inclusive_all || room?.room_rates_info?.rack_rate || 0;
   const currencySign = room?.currency_sign || 'RM';
-  const subtotal = (parseFloat(price) * parseInt(numRooms || 1, 10)).toFixed(2);
+  const parsedRooms = Math.max(1, parseInt(numRooms || 1, 10));
+  const parsedNights = Math.max(1, parseInt(nightCount || 1, 10));
+  const subtotal = (parseFloat(price) * parsedRooms).toFixed(2);
   const discountAmount = promoApplied && appliedPromoData ? parseFloat(appliedPromoData.discountAmount || 0) : 0;
-  const totalPrice = Math.max(0, parseFloat(subtotal) - discountAmount).toFixed(2);
+
+  // Tourism Tax (TTx): RM 10 per room per night for foreign (non-Malaysian) guests
+  const isMalaysian = (formData.countryIso || 'MY') === 'MY';
+  const tourismTaxRatePerNight = 10;
+  const tourismTax = !isMalaysian ? (tourismTaxRatePerNight * parsedNights * parsedRooms) : 0;
+  const totalPrice = Math.max(0, parseFloat(subtotal) - discountAmount + tourismTax).toFixed(2);
+
+  // Identity validation state evaluator
+  const handleIdNumberChange = (e) => {
+    const rawVal = e.target.value;
+    let formatted = rawVal;
+    if (isMalaysian) {
+      formatted = formatMalaysianIC(rawVal);
+    } else {
+      formatted = rawVal.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
+    }
+    setIdNumber(formatted);
+    if (idTouched) {
+      const check = isMalaysian ? validateMalaysianIC(formatted) : validatePassportNumber(formatted);
+      setIdError(check.valid ? '' : check.message);
+    }
+  };
+
+  const handleIdNumberBlur = () => {
+    setIdTouched(true);
+    const check = isMalaysian ? validateMalaysianIC(idNumber) : validatePassportNumber(idNumber);
+    setIdError(check.valid ? '' : check.message);
+  };
+
+  const idValidation = isMalaysian
+    ? validateMalaysianIC(idNumber)
+    : validatePassportNumber(idNumber);
 
   // Promo Code Validation & Calculation:
   // Handles all 3 types:
@@ -282,7 +413,7 @@ const HotelCheckout = () => {
   };
 
   // Complete Booking & Open Fiuu Payment Gateway
-  const handleBookNow = () => {
+  const handleBookNow = async () => {
     // 1. Validation
     if (!formData.firstName.trim() || !formData.lastName.trim()) {
       alert('Please enter your first and last name.');
@@ -296,10 +427,32 @@ const HotelCheckout = () => {
       alert('Please enter your phone number.');
       return;
     }
+
+    // Identity verification for Tourism Tax (validation only, not stored)
+    if (isMalaysian) {
+      const icCheck = validateMalaysianIC(idNumber);
+      if (!icCheck.valid) {
+        setIdTouched(true);
+        setIdError(icCheck.message);
+        alert(icCheck.message);
+        return;
+      }
+    } else {
+      const passportCheck = validatePassportNumber(idNumber);
+      if (!passportCheck.valid) {
+        setIdTouched(true);
+        setIdError(passportCheck.message);
+        alert(passportCheck.message);
+        return;
+      }
+    }
+
     if (!formData.termsAccepted) {
       alert('Please accept the Terms & Conditions and Privacy Policy.');
       return;
     }
+
+    setSubmitting(true);
 
     // Resolve IDs with multiple safe fallbacks (state, room, rawEzee, rawZoho, cobnb_hotel_selection)
     const savedHotelInfo = (() => {
@@ -341,7 +494,9 @@ const HotelCheckout = () => {
       || savedHotelInfo.apiKey
       || '';
 
-    // 2. Prepare Booking Payload for Debug / Post-Payment Booking
+    // 2. Prepare Booking Payload
+    const guestCountryName = formData.countryName || (isMalaysian ? 'Malaysia' : (COUNTRY_CODES.find(c => c.iso === formData.countryIso)?.name || formData.countryIso));
+
     const bookingPayload = {
       hotelCode: resolvedHotelCode,
       apiKey: resolvedApiKey,
@@ -358,7 +513,9 @@ const HotelCheckout = () => {
         firstName: formData.firstName,
         lastName: formData.lastName,
         email: formData.email,
-        phone: `${formData.countryCode}${formData.mobile}`
+        phone: `${formData.countryCode}${formData.mobile}`,
+        country: guestCountryName,
+        countryIso: formData.countryIso || 'MY'
       },
       appliedPromo: appliedPromoData ? {
         code: appliedPromoData.code,
@@ -367,23 +524,72 @@ const HotelCheckout = () => {
       } : null,
       subtotalAmount: subtotal,
       discountAmount: discountAmount,
+      tourismTaxAmount: tourismTax,
       totalAmount: totalPrice
     };
 
-    /*
-    ====================================================================
-    BOOK ROOM API CALL (REMAINS COMMENTED OUT AS REQUESTED)
-    ====================================================================
-    try {
-      const response = await axios.post('/ezee-api/booking/reservation_api/booking.php', bookingPayload);
-      if (response.data?.success) {
-        navigate('/booking-confirmation', { state: { booking: response.data } });
-      }
-    } catch (err) {
-      console.error('Booking failed:', err);
+    // Resolve required eZee IDs before payment
+    if (!resolvedHotelCode || !resolvedApiKey || !resolvedRoomTypeId) {
+      setSubmitting(false);
+      alert('Booking configuration is incomplete for this room. Please return to availability and select your room again.');
+      return;
     }
-    ====================================================================
-    */
+
+    const numRoomsInt = Math.max(1, parseInt(bookingPayload.numRooms || 1, 10));
+    const effectiveNights = calculateNightCount(bookingPayload.checkInDate, bookingPayload.checkOutDate, nightCount);
+
+    // Live availability check before redirecting to Fiuu payment gateway
+    try {
+      const checkUrl = `/ezee-api/booking/reservation_api/listing.php?request_type=RoomList&HotelCode=${encodeURIComponent(resolvedHotelCode)}&APIKey=${encodeURIComponent(resolvedApiKey)}&check_in_date=${encodeURIComponent(checkInDate)}&check_out_date=${encodeURIComponent(checkOutDate)}&number_adults=${encodeURIComponent(adults || 1)}&number_children=${encodeURIComponent(children || 0)}&num_rooms=${encodeURIComponent(numRoomsInt)}&property_configuration_info=0&showtax=1&show_only_available_rooms=0&language=en&packagefor=DESKTOP&promotionfor=DESKTOP`;
+      const availRes = await axios.get(checkUrl, { timeout: 6000 });
+      if (Array.isArray(availRes?.data) && !availRes.data[0]?.['Error Details']) {
+        const liveRoom = availRes.data.find(r =>
+          String(r?.roomtypeunkid || '') === String(resolvedRoomTypeId) &&
+          (!resolvedRateTypeId || String(r?.ratetypeunkid || '') === String(resolvedRateTypeId))
+        ) || availRes.data.find(r => String(r?.roomtypeunkid || '') === String(resolvedRoomTypeId));
+
+        if (liveRoom) {
+          const liveAvailCount = Number(liveRoom.min_ava_rooms);
+          if (Number.isFinite(liveAvailCount) && liveAvailCount < numRoomsInt) {
+            setSubmitting(false);
+            alert('Sorry, this room just sold out or does not have enough units available for your selected dates. Please choose another room or date.');
+            return;
+          }
+        }
+      }
+    } catch (availErr) {
+      console.warn('Notice: Pre-payment live availability check skipped due to network error:', availErr?.message || availErr);
+    }
+
+    // Construct official eZee BookingData JSON format per specification (comma-separated per-night rates for multi-night stays)
+    const roomDetails = buildEzeeRoomDetails({
+      numRooms: numRoomsInt,
+      nights: effectiveNights,
+      room,
+      bookingPayload,
+      roomTypeId: resolvedRoomTypeId,
+      rateTypeId: resolvedRateTypeId,
+      roomRateId: resolvedRoomRateId
+    });
+
+    const bookingData = {
+      Room_Details: roomDetails,
+      check_in_date: bookingPayload.checkInDate,
+      check_out_date: bookingPayload.checkOutDate,
+      Booking_Payment_Mode: 'Online',
+      Email_Address: String(bookingPayload.guest?.email || 'guest@cobnb.com').trim() || 'guest@cobnb.com',
+      Source_Id: '',
+      MobileNo: String(bookingPayload.guest?.phone || '').trim(),
+      Address: '',
+      State: '',
+      Country: guestCountryName || 'Malaysia',
+      City: '',
+      Zipcode: '',
+      Fax: '',
+      Device: 'DESKTOP',
+      Languagekey: 'en',
+      paymenttypeunkid: ''
+    };
 
     // 3. Fiuu Live Credentials
     const merchantID = 'JPcobnb04';
@@ -400,37 +606,78 @@ const HotelCheckout = () => {
     const billMobile = `${formData.countryCode || '+60'}${cleanMobile}`.replace(/\s+/g, '');
     const billEmail = formData.email.trim() || 'guest@cobnb.com';
     const billDesc = `${room.Room_Name || 'Room Booking'} - ${hotelName || 'CoBnb'}`.slice(0, 95);
-    const returnUrl = `${window.location.origin}/payment-return`;
+    const returnUrl = `${FIUU_API_BASE}/return`;
 
-    // Save pending booking details and bookingPayload in sessionStorage
+    // Clean, lightweight pending booking payload (avoids sending heavy raw arrays/HTML to prevent WAF issues)
+    const cleanRoomData = {
+      Room_Name: room.Room_Name || room.Roomtype_Name || 'Room',
+      Roomtype_Name: room.Roomtype_Name || room.Room_Name || 'Room',
+      room_main_image: room.room_main_image || '',
+      hotelcode: resolvedHotelCode,
+      apiKey: resolvedApiKey,
+      roomtypeunkid: resolvedRoomTypeId,
+      ratetypeunkid: resolvedRateTypeId,
+      roomrateunkid: resolvedRoomRateId
+    };
+
+    const pendingBookingRecord = {
+      orderid,
+      amount: formattedAmount,
+      currency: currencySign || 'MYR',
+      hotelCode: resolvedHotelCode,
+      apiKey: resolvedApiKey,
+      hotelName: hotelName || savedHotelInfo.hotelName || 'CoBnb',
+      bookingPayload,
+      bookingData,
+      room: cleanRoomData,
+      checkInDate,
+      checkOutDate,
+      adults,
+      children,
+      numRooms,
+      nightCount,
+      guest: bookingPayload.guest,
+      createdAt: new Date().toISOString()
+    };
+
+    // Save pending booking details in sessionStorage and localStorage
     try {
-      sessionStorage.setItem('cobnb_pending_booking', JSON.stringify({
-        orderid,
-        amount: formattedAmount,
-        currency: currencySign || 'MYR',
-        bookingPayload,
-        room: {
-          ...room,
-          hotelcode: resolvedHotelCode,
-          apiKey: resolvedApiKey,
-          roomtypeunkid: resolvedRoomTypeId,
-          ratetypeunkid: resolvedRateTypeId,
-          roomrateunkid: resolvedRoomRateId
-        },
-        hotelCode: resolvedHotelCode,
-        apiKey: resolvedApiKey,
-        hotelName: hotelName || savedHotelInfo.hotelName || 'CoBnb',
-        checkInDate,
-        checkOutDate,
-        adults,
-        children,
-        numRooms,
-        nightCount,
-        formData,
-        appliedPromoData,
-        secretKey
-      }));
+      sessionStorage.setItem('cobnb_pending_booking', JSON.stringify(pendingBookingRecord));
+      localStorage.setItem(`cobnb_booking_${orderid}`, JSON.stringify(pendingBookingRecord));
+      localStorage.setItem('cobnb_last_orderid', orderid);
     } catch (_) { }
+
+    // Save pending booking to AWS Lambda Webhook Service (persists in S3)
+    const primarySaveUrl = `${FIUU_API_BASE}/pending-booking`;
+    let savedToBackend = false;
+    try {
+      await axios.post(primarySaveUrl, pendingBookingRecord, {
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 8000
+      });
+      savedToBackend = true;
+      console.log('✅ Pending booking saved to AWS webhook service for Order:', orderid);
+    } catch (saveErr) {
+      console.warn('⚠️ Notice: Could not save pending booking to primary URL, attempting fallback:', saveErr);
+      if (primarySaveUrl.startsWith('http')) {
+        try {
+          await axios.post('/fiuu-webhook/pending-booking', pendingBookingRecord, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 8000
+          });
+          savedToBackend = true;
+          console.log('✅ Pending booking saved via fallback proxy for Order:', orderid);
+        } catch (fallbackErr) {
+          console.error('❌ Fallback save also failed:', fallbackErr);
+        }
+      }
+    }
+
+    if (!savedToBackend) {
+      setSubmitting(false);
+      alert('Unable to register your booking session before payment. Please check your internet connection and try again.');
+      return;
+    }
 
     console.group('%c💳 Initiating Fiuu Payment Gateway', 'color: #3b82f6; font-size: 14px; font-weight: bold;');
     console.log('Merchant ID:', merchantID);
@@ -438,9 +685,11 @@ const HotelCheckout = () => {
     console.log('Amount:', formattedAmount);
     console.log('vcode (MD5):', vcode);
     console.log('Return URL:', returnUrl);
+    console.log('Webhook URL (callbackurl):', FIUU_WEBHOOK_URL);
     console.groupEnd();
 
-    // 3. Open Fiuu Payment Gateway via auto-submitting POST form
+
+    // 4. Open Fiuu Payment Gateway via auto-submitting POST form
     const paymentUrl = `https://payment.fiuu.com/MOLPay/pay/${merchantID}/`;
     const form = document.createElement('form');
     form.setAttribute('method', 'POST');
@@ -457,7 +706,8 @@ const HotelCheckout = () => {
       country: formData.countryIso || 'MY',
       cur: 'MYR',
       vcode: vcode,
-      returnurl: returnUrl
+      returnurl: `${returnUrl}?orderid=${encodeURIComponent(orderid)}`,
+      callbackurl: FIUU_WEBHOOK_URL
     };
 
     Object.entries(fields).forEach(([key, val]) => {
@@ -578,40 +828,147 @@ const HotelCheckout = () => {
                   <p style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '6px', display: 'flex', alignItems: 'center', gap: '4px' }}><Lock size={10} /> Booking confirmation will be sent here</p>
                 </div>
 
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label style={labelStyle}>
+                    <Globe size={13} style={{ display: 'inline', verticalAlign: '-1px', marginRight: '4px' }} />
+                    Country / Nationality <span style={{ color: '#ef4444' }}>*</span>
+                  </label>
+                  <select
+                    name="countryIso"
+                    value={formData.countryIso || 'MY'}
+                    onChange={handleCountryChange}
+                    style={{
+                      ...inputStyle,
+                      cursor: 'pointer',
+                      height: '42px',
+                      fontSize: '14px',
+                      fontWeight: 500
+                    }}
+                  >
+                    <optgroup label="Popular Countries">
+                      {POPULAR_COUNTRY_ISOS.map(iso => {
+                        const c = COUNTRY_CODES.find(item => item.iso === iso);
+                        if (!c) return null;
+                        return (
+                          <option key={`pop-${c.iso}`} value={c.iso}>
+                            {c.flag} {c.name} ({c.iso})
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                    <optgroup label="All Countries">
+                      {COUNTRY_CODES.map(c => (
+                        <option key={`all-${c.iso}`} value={c.iso}>
+                          {c.flag} {c.name} ({c.iso})
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+
+                  {isMalaysian ? (
+                    <div style={{ marginTop: '6px', fontSize: '11px', color: '#10b981', display: 'flex', alignItems: 'center', gap: '5px', fontWeight: 600 }}>
+                      <Check size={13} />
+                      <span>Malaysian Citizen / Resident — Exempt from Tourism Tax (TTx)</span>
+                    </div>
+                  ) : (
+                    <div style={{ marginTop: '6px', fontSize: '12px', color: '#d97706', background: 'rgba(245, 158, 11, 0.08)', padding: '6px 10px', borderRadius: '6px', border: '1px solid rgba(245, 158, 11, 0.25)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Info size={14} style={{ flexShrink: 0 }} />
+                      <span>Non-Malaysian guest: <strong>Malaysian Tourism Tax (RM 10 / night)</strong> will be added to Price Summary</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Identity Verification for Tourism Tax (Strictly in-memory, NOT saved) */}
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label style={labelStyle}>
+                    <CreditCard size={13} style={{ display: 'inline', verticalAlign: '-1px', marginRight: '4px' }} />
+                    {isMalaysian ? 'Malaysian Identity Card (MyKad / IC)' : 'Passport Number'} <span style={{ color: '#ef4444' }}>*</span>
+                  </label>
+                  <div style={{ position: 'relative' }}>
+                    <input
+                      type="text"
+                      name="idNumber"
+                      value={idNumber}
+                      onChange={handleIdNumberChange}
+                      onBlur={handleIdNumberBlur}
+                      placeholder={isMalaysian ? 'YYMMDD-PB-###G' : 'Passport Number'}
+                      maxLength={isMalaysian ? 14 : 15}
+                      style={{
+                        ...inputStyle,
+                        borderColor: idError ? '#ef4444' : (idValidation.valid ? '#10b981' : inputStyle.borderColor),
+                        textTransform: isMalaysian ? 'none' : 'uppercase',
+                        letterSpacing: '0.5px'
+                      }}
+                    />
+                    {idValidation.valid && (
+                      <span style={{
+                        position: 'absolute',
+                        right: '12px',
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        color: '#10b981',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        background: 'var(--color-bg-secondary)',
+                        padding: '2px 6px',
+                        borderRadius: '4px'
+                      }}>
+                        <Check size={14} />
+                        {isMalaysian ? `Valid MyKad${idValidation.gender ? ` (${idValidation.gender})` : ''}` : 'Valid Passport'}
+                      </span>
+                    )}
+                  </div>
+
+                  {idError ? (
+                    <p style={{ fontSize: '11px', color: '#ef4444', margin: '4px 0 0 0', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                      <AlertCircle size={12} /> {idError}
+                    </p>
+                  ) : (
+                    <p style={{ fontSize: '11px', color: 'var(--color-text-muted)', margin: '4px 0 0 0' }}>
+                      {isMalaysian
+                        ? '12-digit MyKad / MyPR number to verify Malaysian Tourism Tax (TTx) exemption. Not stored.'
+                        : 'Passport number required for foreign guests subject to Malaysian Tourism Tax (TTx). Not stored.'}
+                    </p>
+                  )}
+                </div>
+
                 <div style={{ gridColumn: '1 / -1', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-                  <div style={{ flex: '1 1 200px', minWidth: '160px', maxWidth: '280px' }}>
-                    <label style={labelStyle}>Country / Code</label>
+                  <div style={{ flex: '0 0 130px', minWidth: '120px' }}>
+                    <label style={labelStyle}>Dial Code</label>
                     <select
-                      name="countryIso"
-                      value={formData.countryIso || 'MY'}
-                      onChange={handleCountryCodeChange}
+                      name="countryCode"
+                      value={formData.countryCode || '+60'}
+                      onChange={handlePhoneDialCodeChange}
                       style={{
                         ...inputStyle,
                         cursor: 'pointer',
                         textOverflow: 'ellipsis'
                       }}
                     >
-                      <optgroup label="Popular Countries">
+                      <optgroup label="Popular">
                         {POPULAR_COUNTRY_ISOS.map(iso => {
                           const c = COUNTRY_CODES.find(item => item.iso === iso);
                           if (!c) return null;
                           return (
-                            <option key={`pop-${c.iso}`} value={c.iso}>
-                              {c.flag} {c.name} ({c.code})
+                            <option key={`dial-pop-${c.iso}`} value={c.code}>
+                              {c.flag} {c.code}
                             </option>
                           );
                         })}
                       </optgroup>
                       <optgroup label="All Countries">
                         {COUNTRY_CODES.map(c => (
-                          <option key={`all-${c.iso}`} value={c.iso}>
-                            {c.flag} {c.name} ({c.code})
+                          <option key={`dial-all-${c.iso}`} value={c.code}>
+                            {c.flag} {c.code} ({c.name})
                           </option>
                         ))}
                       </optgroup>
                     </select>
                   </div>
-                  <div style={{ flex: '2 1 200px' }}>
+                  <div style={{ flex: '1 1 200px' }}>
                     <label style={labelStyle}>Phone Number <span style={{ color: '#ef4444' }}>*</span></label>
                     <input
                       type="tel"
@@ -820,19 +1177,19 @@ const HotelCheckout = () => {
 
               <button
                 onClick={handleBookNow}
-                disabled={!formData.termsAccepted}
+                disabled={!formData.termsAccepted || submitting}
                 style={{
                   width: '100%',
                   padding: '14px',
                   marginTop: '24px',
-                  background: formData.termsAccepted ? 'var(--color-accent)' : 'var(--color-bg-main)',
-                  color: formData.termsAccepted ? '#fff' : 'var(--color-text-muted)',
-                  border: formData.termsAccepted ? 'none' : '1px solid var(--color-border)',
+                  background: (formData.termsAccepted && !submitting) ? 'var(--color-accent)' : 'var(--color-bg-main)',
+                  color: (formData.termsAccepted && !submitting) ? '#fff' : 'var(--color-text-muted)',
+                  border: (formData.termsAccepted && !submitting) ? 'none' : '1px solid var(--color-border)',
                   borderRadius: '10px',
                   fontSize: '15px',
                   fontWeight: 700,
-                  cursor: formData.termsAccepted ? 'pointer' : 'not-allowed',
-                  boxShadow: formData.termsAccepted ? '0 4px 12px rgba(0, 0, 0, 0.1)' : 'none',
+                  cursor: (formData.termsAccepted && !submitting) ? 'pointer' : 'not-allowed',
+                  boxShadow: (formData.termsAccepted && !submitting) ? '0 4px 12px rgba(0, 0, 0, 0.1)' : 'none',
                   transition: 'all 0.3s transform',
                   display: 'flex',
                   alignItems: 'center',
@@ -840,7 +1197,9 @@ const HotelCheckout = () => {
                   gap: '6px'
                 }}
               >
-                Complete Booking <ChevronRight size={16} />
+                {submitting ? 'Connecting to Payment Gateway...' : (
+                  <>Complete Booking <ChevronRight size={16} /></>
+                )}
               </button>
             </div>
 
@@ -918,6 +1277,34 @@ const HotelCheckout = () => {
                         <Tag size={12} /> {appliedPromoData.badgeLabel} ({appliedPromoData.code})
                       </span>
                       <span>-{currencySign} {appliedPromoData.discountAmount}</span>
+                    </div>
+                  )}
+
+                  {/* Tourism Tax Row */}
+                  {tourismTax > 0 ? (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-text-main)', background: 'rgba(245, 158, 11, 0.08)', padding: '8px 10px', borderRadius: '8px', border: '1px solid rgba(245, 158, 11, 0.2)' }}>
+                      <div>
+                        <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <span>Tourism Tax (TTx)</span>
+                          <span style={{ fontSize: '10px', padding: '1px 6px', background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', borderRadius: '4px', fontWeight: 600 }}>Non-Malaysian</span>
+                        </div>
+                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                          RM 10.00 × {parsedRooms} room{parsedRooms > 1 ? 's' : ''} × {parsedNights} night{parsedNights > 1 ? 's' : ''}
+                        </div>
+                      </div>
+                      <span style={{ fontWeight: 700, color: '#d97706', alignSelf: 'center' }}>
+                        +{currencySign} {tourismTax.toFixed(2)}
+                      </span>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-text-muted)' }}>
+                      <div>
+                        <span>Tourism Tax (TTx)</span>
+                        <div style={{ fontSize: '11px', color: '#10b981' }}>
+                          {idValidation.valid ? 'Exempt (MyKad Verified)' : 'Malaysian Citizen / Resident'}
+                        </div>
+                      </div>
+                      <span style={{ color: '#10b981', fontWeight: 600 }}>Exempt</span>
                     </div>
                   )}
 

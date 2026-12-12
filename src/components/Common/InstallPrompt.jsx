@@ -134,7 +134,7 @@ const InstallPrompt = () => {
               overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center',
               boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
             }}>
-              <img src="/images/cobnblogonew.png" alt="COBNB+" style={{ width: '82%', height: '82%', objectFit: 'contain' }} />
+              <img src="/images/cobnb_web.png" alt="COBNB+" style={{ width: '82%', height: '82%', objectFit: 'contain' }} />
             </div>
 
             {/* Text */}

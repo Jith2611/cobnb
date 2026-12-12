@@ -9,10 +9,16 @@
   "orientation": "portrait-primary",
   "icons": [
     {
-      "src": "/images/cobnblogonew.png",
-      "sizes": "192x192 512x512",
+      "src": "/images/cobnb_web.png",
+      "sizes": "192x192 480x480 512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/images/cobnb_web.png",
+      "sizes": "480x480",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

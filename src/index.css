@@ -54,6 +54,22 @@
   --color-border: #333333;
 }
 
+:root input[type="date"],
+:root input[type="datetime-local"],
+[data-theme='light'] input[type="date"],
+[data-theme='light'] input[type="datetime-local"] {
+  color-scheme: light !important;
+}
+
+:root input[type="date"]::-webkit-calendar-picker-indicator,
+:root input[type="datetime-local"]::-webkit-calendar-picker-indicator,
+[data-theme='light'] input[type="date"]::-webkit-calendar-picker-indicator,
+[data-theme='light'] input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+  filter: none !important;
+  cursor: pointer;
+  opacity: 0.85 !important;
+}
+
 [data-theme='dark'] input[type="date"],
 [data-theme='dark'] input[type="datetime-local"] {
   color-scheme: dark !important;

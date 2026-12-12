@@ -3,6 +3,10 @@ export const client_id = '1000.H226GTYRZ82DF8PGS2SEJ3AXND4IRN';
 export const client_secret= 'bb3aa7443720faa5c121f66467bc05eb2fb76fce81';
 export const grant_type ='refresh_token';
 
+// AWS Fiuu Webhook & Pending Booking Service
+export const FIUU_WEBHOOK_URL = 'https://member.cobnb.com.my/fiuu-webhook';
+export const FIUU_API_BASE = 'https://member.cobnb.com.my/fiuu-webhook';
+
 export const tourdata = [
     {
         id : 1,

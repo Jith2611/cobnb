@@ -3,6 +3,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import zohoAxios from '../../../utility/axiosInstance';
 import { getData } from '../../../utility/LocalStorageService';
+import { FIUU_API_BASE } from '../../../constants/appconstant';
+import { calculateNightCount, buildEzeeRoomDetails } from '../../../utility/ezeeBookingHelper';
 import {
   CheckCircle2,
   XCircle,
@@ -67,13 +69,114 @@ const PaymentReturn = () => {
     }
     setPaymentData(data);
 
+    const activeOrderid = data.orderid
+      || searchParams.get('orderid')
+      || (() => {
+        try {
+          return JSON.parse(sessionStorage.getItem('cobnb_pending_booking') || '{}').orderid;
+        } catch (_) { return null; }
+      })()
+      || localStorage.getItem('cobnb_last_orderid');
+
     try {
       const stored = sessionStorage.getItem('cobnb_pending_booking');
       if (stored) {
         setPendingBooking(JSON.parse(stored));
+      } else if (activeOrderid) {
+        const localStored = localStorage.getItem(`cobnb_booking_${activeOrderid}`);
+        if (localStored) {
+          setPendingBooking(JSON.parse(localStored));
+        }
       }
     } catch (e) {
-      console.warn('Could not read pending booking from sessionStorage', e);
+      console.warn('Could not read pending booking from storage', e);
+    }
+
+    // Check AWS Webhook Status for this Order (auto-recovers booking even across devices!)
+    if (activeOrderid) {
+      let pollCount = 0;
+      const maxPolls = 24; // 24 * 1500ms = 36 seconds total
+      let pollTimer = null;
+      let latestBackendError = null;
+
+      const handleStatusData = (resData) => {
+        if (!resData?.success) return false;
+        console.log('📡 AWS Webhook status check response:', resData);
+        if (resData.isConfirmed && resData.reservationNo) {
+          if (pollTimer) clearInterval(pollTimer);
+          setBookingLoading(false);
+          const confirmedBookingData = {
+            ReservationNo: resData.reservationNo,
+            ReservationGuarantee: 'Confirm Booking',
+            Confirmed_Type: '1',
+            isPaid: true,
+            paymentStatus: 'PAID'
+          };
+          navigate('/booking-confirmation', {
+            state: {
+              booking: confirmedBookingData,
+              bookingPayload: resData.bookingPayload || rawPayload,
+              paymentData: data,
+              room: resData.room || pendingBooking?.room,
+              hotelName: resData.hotelName || pendingBooking?.hotelName
+            }
+          });
+          return true;
+        }
+
+        if (resData.lastError) {
+          latestBackendError = resData.lastError;
+        }
+
+        if (resData.hotelCode) {
+          setPendingBooking(prev => prev || {
+            orderid: activeOrderid,
+            hotelCode: resData.hotelCode,
+            hotelName: resData.hotelName,
+            bookingPayload: resData.bookingPayload,
+            room: resData.room
+          });
+        }
+        return false;
+      };
+
+      const queryStatus = async () => {
+        try {
+          const res = await axios.get(`${FIUU_API_BASE}/booking-status?orderid=${encodeURIComponent(activeOrderid)}`, { timeout: 6000 });
+          return handleStatusData(res.data);
+        } catch (err) {
+          try {
+            const fallbackRes = await axios.get(`/fiuu-webhook/booking-status?orderid=${encodeURIComponent(activeOrderid)}`, { timeout: 6000 });
+            return handleStatusData(fallbackRes.data);
+          } catch (_) {
+            return false;
+          }
+        }
+      };
+
+      // Initial check
+      queryStatus().then(confirmed => {
+        // If payment was successful and not yet confirmed by webhook, poll for confirmation
+        if (!confirmed && data.status === '00') {
+          setBookingLoading(true);
+          pollTimer = setInterval(async () => {
+            pollCount++;
+            const isDone = await queryStatus();
+            if (isDone) {
+              clearInterval(pollTimer);
+              setBookingLoading(false);
+            } else if (pollCount >= maxPolls || (latestBackendError && pollCount >= 4)) {
+              clearInterval(pollTimer);
+              setBookingLoading(false);
+              setBookingError(
+                latestBackendError
+                  ? `Payment was captured, but reservation creation returned an issue: ${latestBackendError}. Please click Retry Confirmation or contact support with Order ID ${activeOrderid}.`
+                  : `Payment was captured, and your reservation is still being finalized. Please click Retry Confirmation or contact support with Order ID ${activeOrderid}.`
+              );
+            }
+          }, 1500);
+        }
+      });
     }
 
     console.group('%c💳 Fiuu Payment Gateway Response', 'color: #3b82f6; font-size: 14px; font-weight: bold;');
@@ -206,48 +309,17 @@ const PaymentReturn = () => {
     totalAmount: rawPayload.totalAmount || pendingBooking?.amount || '0.00'
   };
 
-  // Construct official eZee BookingData JSON format per specification
-  const numRoomsInt = Math.max(1, parseInt(bookingPayload.numRooms || 1, 10));
-  const roomDetails = {};
-  for (let i = 1; i <= numRoomsInt; i++) {
-    const roomKey = `Room_${i}`;
-    const rawPrice = pendingBooking?.room?.room_rates_info?.totalprice_inclusive_all
-      || pendingBooking?.room?.room_rates_info?.rack_rate
-      || bookingPayload.totalAmount
-      || bookingPayload.subtotalAmount
-      || '0';
-    const perRoomBaseRate = (parseFloat(rawPrice) / numRoomsInt).toFixed(2);
-
-    const rObj = {
-      Rateplan_Id: String(effectiveRoomRateId || effectiveRoomTypeId || ''),
-      Ratetype_Id: String(effectiveRateTypeId || effectiveRoomTypeId || ''),
-      Roomtype_Id: String(effectiveRoomTypeId || ''),
-      baserate: String(perRoomBaseRate),
-      extradultrate: String(pendingBooking?.room?.room_rates_info?.extradultrate || "0"),
-      extrachildrate: String(pendingBooking?.room?.room_rates_info?.extrachildrate || "0"),
-      number_adults: String(bookingPayload.numAdults || 1),
-      number_children: String(bookingPayload.numChildren || 0),
-      ExtraChild_Age: parseInt(bookingPayload.numChildren || 0, 10) > 0 ? String(bookingPayload.extraChildAge || "5") : "",
-      Title: String(bookingPayload.guest?.title || 'Mr.'),
-      First_Name: String(bookingPayload.guest?.firstName || 'Guest').trim() || 'Guest',
-      Last_Name: String(bookingPayload.guest?.lastName || 'User').trim() || 'User',
-      Gender: '',
-      SpecialRequest: ''
-    };
-
-    // Note: Only include Promotion_Details if an actual eZee Promotion_Id exists,
-    // otherwise passing empty Promotion_Id triggers ParametersMissing error.
-    if (bookingPayload.appliedPromo?.id && bookingPayload.appliedPromo?.code) {
-      rObj.Promotion_Details = {
-        Promotional_Code: String(bookingPayload.appliedPromo.code),
-        Promotion_Id: String(bookingPayload.appliedPromo.id),
-        Promotion_Name: String(bookingPayload.appliedPromo.name || bookingPayload.appliedPromo.code),
-        Promotion_Description: String(bookingPayload.appliedPromo.type || '')
-      };
-    }
-
-    roomDetails[roomKey] = rObj;
-  }
+  // Construct official eZee BookingData JSON format per specification (comma-separated per-night rates for multi-night stays)
+  const effectiveNights = calculateNightCount(bookingPayload.checkInDate, bookingPayload.checkOutDate, pendingBooking?.nightCount);
+  const roomDetails = buildEzeeRoomDetails({
+    numRooms: bookingPayload.numRooms || 1,
+    nights: effectiveNights,
+    room: pendingBooking?.room,
+    bookingPayload,
+    roomTypeId: effectiveRoomTypeId,
+    rateTypeId: effectiveRateTypeId,
+    roomRateId: effectiveRoomRateId
+  });
 
   const bookingData = {
     Room_Details: roomDetails,
@@ -278,6 +350,33 @@ const PaymentReturn = () => {
 
   // Call eZee InsertBooking API on Make Booking button press
   const callBookingApi = async () => {
+    // 0. Idempotency safety check: verify if webhook already created/confirmed the reservation
+    const activeOrderid = paymentData.orderid || pendingBooking?.orderid;
+    if (activeOrderid) {
+      try {
+        const checkRes = await axios.get(`${FIUU_API_BASE}/booking-status?orderid=${encodeURIComponent(activeOrderid)}`, { timeout: 4000 });
+        if (checkRes.data?.isConfirmed && checkRes.data?.reservationNo) {
+          console.log('⚡ Order is already confirmed by webhook! Skipping duplicate creation.');
+          navigate('/booking-confirmation', {
+            state: {
+              booking: {
+                ReservationNo: checkRes.data.reservationNo,
+                ReservationGuarantee: 'Confirm Booking',
+                Confirmed_Type: '1',
+                isPaid: true,
+                paymentStatus: 'PAID'
+              },
+              bookingPayload: checkRes.data.bookingPayload || rawPayload,
+              paymentData,
+              room: checkRes.data.room || pendingBooking?.room,
+              hotelName: checkRes.data.hotelName || pendingBooking?.hotelName
+            }
+          });
+          return;
+        }
+      } catch (_) {}
+    }
+
     // 1. Mandatory validation per eZee documentation
     const missing = [];
     if (!effectiveHotelCode) missing.push('HotelCode');
@@ -399,21 +498,8 @@ const PaymentReturn = () => {
     }
   };
 
-  // Auto-call eZee InsertBooking API directly upon successful payment capture
-  useEffect(() => {
-    if (isSuccess && !hasCalledBookingRef.current && !fetchingKey) {
-      if (effectiveHotelCode && effectiveApiKey) {
-        hasCalledBookingRef.current = true;
-        console.log('⚡ Direct auto-call callBookingApi triggered after payment capture');
-        callBookingApi();
-      } else if (!resolvedApiKey && !apiKeyOverride && effectiveHotelCode) {
-        // Waiting for auto-fetch of apiKey from Zoho
-      } else if (!effectiveHotelCode || !effectiveApiKey) {
-        hasCalledBookingRef.current = true;
-        setBookingError('Missing property credentials (HotelCode or APIKey). Please check booking details.');
-      }
-    }
-  }, [isSuccess, fetchingKey, effectiveHotelCode, effectiveApiKey, resolvedApiKey, apiKeyOverride]);
+  // Note: Backend Webhook (Lambda) is the sole authority for creating the eZee reservation.
+  // The client polls status and redirects. callBookingApi is only available as an explicit manual fallback.
 
   const handleRetryCheckout = () => {
     if (pendingBooking?.room) {
