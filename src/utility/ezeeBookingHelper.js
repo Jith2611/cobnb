@@ -26,17 +26,36 @@ export function sanitizeEzeeText(val, fallback = '') {
   return cleaned || fallback;
 }
 
-export function formatNightlyBaseRates(perRoomTotal, nights, dailyRates = null) {
+export function formatNightlyBaseRates(perRoomTotal, nights, dailyRates = null, discountPerRoom = 0) {
   const safeNights = Math.max(1, parseInt(nights || 1, 10) || 1);
+  const safeDiscount = Math.max(0, parseFloat(discountPerRoom) || 0);
 
   if (safeNights > 1 && Array.isArray(dailyRates) && dailyRates.length === safeNights) {
-    const rates = dailyRates.map(d => (parseFloat(d?.rate ?? d?.baseRateStr ?? 0) || 0).toFixed(2));
-    if (rates.every(r => parseFloat(r) >= 0)) {
-      return rates.join(',');
+    const nightCents = dailyRates.map(d => Math.round((parseFloat(d?.rate ?? d?.baseRateStr ?? 0) || 0) * 100));
+    if (nightCents.every(c => c >= 0)) {
+      if (safeDiscount > 0) {
+        const totalCents = nightCents.reduce((s, c) => s + c, 0);
+        const discountCents = Math.min(totalCents, Math.round(safeDiscount * 100));
+        if (totalCents > 0) {
+          let remainingDiscount = discountCents;
+          const discounted = nightCents.map((c, idx) => {
+            const share = idx === nightCents.length - 1
+              ? remainingDiscount
+              : Math.min(c, Math.round((c / totalCents) * discountCents));
+            remainingDiscount -= share;
+            return (Math.max(0, c - share) / 100).toFixed(2);
+          });
+          return discounted.join(',');
+        }
+      }
+      return nightCents.map(c => (c / 100).toFixed(2)).join(',');
     }
   }
 
-  const totalCents = Math.round((parseFloat(perRoomTotal) || 0) * 100);
+  const grossCents = Math.round((parseFloat(perRoomTotal) || 0) * 100);
+  const discountCents = Math.round(safeDiscount * 100);
+  const totalCents = Math.max(0, grossCents - discountCents);
+
   if (safeNights === 1) {
     return (totalCents / 100).toFixed(2);
   }
@@ -84,8 +103,11 @@ export function buildEzeeRoomDetails({
     ? parseFloat(singleRoomTotalRaw)
     : (parseFloat(bookingPayload?.subtotalAmount || bookingPayload?.totalAmount || 0) / numRoomsInt);
 
+  const totalDiscount = Math.max(0, parseFloat(bookingPayload?.discountAmount || 0) || 0);
+  const discountPerRoom = totalDiscount / numRoomsInt;
+
   const dailyRates = room?.dailyRates || room?.room_rates_info?.daily_rates || null;
-  const baserateStr = formatNightlyBaseRates(perRoomTotal, safeNights, dailyRates);
+  const baserateStr = formatNightlyBaseRates(perRoomTotal, safeNights, dailyRates, discountPerRoom);
   const extraAdultStr = formatNightlyExtraRate(room?.room_rates_info?.extradultrate || '0', safeNights);
   const extraChildStr = formatNightlyExtraRate(room?.room_rates_info?.extrachildrate || '0', safeNights);
 

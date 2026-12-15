@@ -156,9 +156,46 @@ function normalizeEzeeBookingData(bookingData) {
 }
 
 /**
- * Helper: Call eZee API to Insert & Confirm Booking
+ * Helper: Safe read of optional idempotency request record from S3 (ignores 403/404 when absent)
  */
-async function executeEzeeBooking(pendingData, fiuuPayment) {
+async function getRequestMapping(clientRequestId) {
+  if (!clientRequestId) return null;
+  try {
+    const key = `${S3_PREFIX}/req-${clientRequestId}.json`;
+    const res = await s3.send(new GetObjectCommand({
+      Bucket: BUCKET_NAME,
+      Key: key
+    }));
+    const raw = await res.Body.transformToString();
+    return JSON.parse(raw);
+  } catch (err) {
+    if (err.name === 'NoSuchKey' || err.name === 'AccessDenied' || err.$metadata?.httpStatusCode === 404 || err.$metadata?.httpStatusCode === 403) {
+      return null;
+    }
+    console.warn(`Non-fatal: error checking request mapping req-${clientRequestId}:`, err?.message || err);
+    return null;
+  }
+}
+
+async function saveRequestMapping(clientRequestId, data) {
+  if (!clientRequestId) return;
+  try {
+    const key = `${S3_PREFIX}/req-${clientRequestId}.json`;
+    await s3.send(new PutObjectCommand({
+      Bucket: BUCKET_NAME,
+      Key: key,
+      Body: JSON.stringify(data),
+      ContentType: 'application/json'
+    }));
+  } catch (err) {
+    console.warn(`Non-fatal: could not save request mapping req-${clientRequestId}:`, err?.message || err);
+  }
+}
+
+/**
+ * Helper: Call eZee InsertBooking to create reservation and return its ReservationNo (e.g. RES17300)
+ */
+async function insertEzeeBooking(pendingData, fiuuPayment = null) {
   const hotelCode = pendingData.hotelCode;
   const apiKey = pendingData.apiKey;
   const rawBookingData = pendingData.bookingData;
@@ -169,12 +206,11 @@ async function executeEzeeBooking(pendingData, fiuuPayment) {
 
   const bookingData = normalizeEzeeBookingData(rawBookingData);
 
-  // Update payment channel in bookingData if available from Fiuu
   if (fiuuPayment?.channel) {
     bookingData.Booking_Payment_Mode = fiuuPayment.channel;
   }
 
-  console.log(`🚀 [eZee] Calling InsertBooking for Order: ${pendingData.orderid}, HotelCode: ${hotelCode}, Room_Details:`, JSON.stringify(bookingData.Room_Details));
+  console.log(`🚀 [eZee] Calling InsertBooking for HotelCode: ${hotelCode}, Room_Details:`, JSON.stringify(bookingData.Room_Details));
 
   const insertParams = new URLSearchParams();
   insertParams.append('request_type', 'InsertBooking');
@@ -210,37 +246,103 @@ async function executeEzeeBooking(pendingData, fiuuPayment) {
     parsedRes?.id;
 
   if (!resNumber) {
-    throw new Error(`eZee InsertBooking did not return a valid ReservationNo: ${insertText}`);
+    const errDetail = Array.isArray(parsedRes) && parsedRes[0]?.['Error Details']
+      ? `${parsedRes[0]['Error Details'].Error_Code}: ${parsedRes[0]['Error Details'].Error_Message}`
+      : insertText;
+    throw new Error(`eZee InsertBooking failed: ${errDetail}`);
   }
 
-  console.log(`✅ [eZee] Reservation Created: #${resNumber}. Now auto-confirming...`);
-
-  // Confirm Booking in eZee
-  let confirmSuccess = false;
-  try {
-    const inventoryMode = parsedRes?.Inventory_Mode || (Array.isArray(parsedRes) && parsedRes[0]?.Inventory_Mode) || 'REGULAR';
-    const processData = {
-      Action: 'ConfirmBooking',
-      ReservationNo: String(resNumber),
-      Inventory_Mode: String(inventoryMode),
-      Error_Text: ''
-    };
-
-    const processUrl = `https://live.ipms247.com/booking/reservation_api/listing.php?request_type=ProcessBooking&HotelCode=${encodeURIComponent(hotelCode)}&APIKey=${encodeURIComponent(apiKey)}&Process_Data=${encodeURIComponent(JSON.stringify(processData))}`;
-
-    const processRes = await fetch(processUrl);
-    const processText = await processRes.text();
-    console.log(`✅ [eZee] ProcessBooking Response:`, processText);
-    confirmSuccess = true;
-  } catch (procErr) {
-    console.warn(`⚠️ [eZee] ProcessBooking non-fatal notice:`, procErr);
-  }
+  const inventoryMode = String(
+    parsedRes?.Inventory_Mode ||
+    (Array.isArray(parsedRes) && parsedRes[0]?.Inventory_Mode) ||
+    'REGULAR'
+  );
 
   return {
     reservationNo: String(resNumber),
-    isConfirmed: true,
-    confirmSuccess,
+    inventoryMode,
     ezeeData: parsedRes
+  };
+}
+
+/**
+ * Helper: Call eZee ProcessBooking (ConfirmBooking / FailBooking / PendingBooking)
+ */
+async function processEzeeBooking(hotelCode, apiKey, reservationNo, inventoryMode = 'REGULAR', action = 'ConfirmBooking', errorText = '') {
+  if (!hotelCode || !apiKey || !reservationNo) {
+    throw new Error(`Missing required fields for ProcessBooking: hotelCode=${hotelCode}, reservationNo=${reservationNo}`);
+  }
+
+  const processData = {
+    Action: String(action),
+    ReservationNo: String(reservationNo),
+    Inventory_Mode: String(inventoryMode || 'REGULAR'),
+    Error_Text: String(errorText || '')
+  };
+
+  console.log(`🔄 [eZee] Calling ProcessBooking (${action}) for ReservationNo: ${reservationNo}`);
+
+  const processUrl = `https://live.ipms247.com/booking/reservation_api/listing.php?request_type=ProcessBooking&HotelCode=${encodeURIComponent(hotelCode)}&APIKey=${encodeURIComponent(apiKey)}&Process_Data=${encodeURIComponent(JSON.stringify(processData))}`;
+  const processRes = await fetch(processUrl);
+  const processText = await processRes.text();
+  console.log(`✅ [eZee] ProcessBooking Response:`, processText);
+
+  let parsedProc;
+  try {
+    parsedProc = JSON.parse(processText);
+  } catch (_) {
+    parsedProc = processText;
+  }
+
+  const procErr = (Array.isArray(parsedProc) && parsedProc[0]?.['Error Details'])
+    || parsedProc?.['Error Details']
+    || (parsedProc?.result && String(parsedProc.result).toLowerCase() === 'error' ? parsedProc : null);
+
+  if (procErr) {
+    const msg = typeof procErr === 'object' ? JSON.stringify(procErr) : String(procErr);
+    throw new Error(`eZee ProcessBooking (${action}) error for ${reservationNo}: ${msg}`);
+  }
+
+  return { success: true, response: parsedProc };
+}
+
+/**
+ * Helper: Confirm an existing eZee reservation (Option 1 flow) or create & confirm (legacy fallback)
+ */
+async function executeEzeeBooking(pendingData, fiuuPayment) {
+  const hotelCode = pendingData.hotelCode;
+  const apiKey = pendingData.apiKey;
+
+  if (pendingData.reservationNo) {
+    const resNumber = String(pendingData.reservationNo);
+    const inventoryMode = String(
+      pendingData.inventoryMode ||
+      pendingData.ezeeData?.Inventory_Mode ||
+      (Array.isArray(pendingData.ezeeData) && pendingData.ezeeData[0]?.Inventory_Mode) ||
+      'REGULAR'
+    );
+
+    console.log(`🎯 [eZee] Pre-created Reservation found (#${resNumber}). Calling ProcessBooking ConfirmBooking...`);
+    await processEzeeBooking(hotelCode, apiKey, resNumber, inventoryMode, 'ConfirmBooking', '');
+
+    return {
+      reservationNo: resNumber,
+      isConfirmed: true,
+      confirmSuccess: true,
+      ezeeData: pendingData.ezeeData || { ReservationNo: resNumber, Inventory_Mode: inventoryMode }
+    };
+  }
+
+  // Legacy flow fallback: InsertBooking first, then ConfirmBooking
+  const inserted = await insertEzeeBooking(pendingData, fiuuPayment);
+  console.log(`✅ [eZee] Reservation Created: #${inserted.reservationNo}. Now auto-confirming...`);
+  await processEzeeBooking(hotelCode, apiKey, inserted.reservationNo, inserted.inventoryMode, 'ConfirmBooking', '');
+
+  return {
+    reservationNo: inserted.reservationNo,
+    isConfirmed: true,
+    confirmSuccess: true,
+    ezeeData: inserted.ezeeData
   };
 }
 
@@ -289,9 +391,9 @@ export const handler = async (event) => {
   const queryParams = event.queryStringParameters || {};
 
   // =========================================================================
-  // ROUTE 1: GET /booking-status?orderid=COBNB-...
+  // ROUTE 1: GET /booking-status?orderid=RES...
   // =========================================================================
-  if (method === 'GET' && (path.includes('booking-status') || queryParams.orderid)) {
+  if (method === 'GET' && !path.includes('return') && (path.includes('booking-status') || queryParams.orderid)) {
     const orderid = queryParams.orderid;
     if (!orderid) {
       return {
@@ -331,18 +433,82 @@ export const handler = async (event) => {
   }
 
   // =========================================================================
-  // ROUTE 2: POST /pending-booking (Save checkout payload before opening Fiuu)
+  // ROUTE 2: POST /pending-booking (Create unconfirmed eZee booking & save S3 record keyed by RES...)
   // =========================================================================
   if (method === 'POST' && (path.includes('pending-booking') || bodyData.action === 'save_pending')) {
-    const { orderid } = bodyData;
-    if (!orderid) {
-      return {
-        statusCode: 400,
-        headers: CORS_HEADERS,
-        body: JSON.stringify({ error: 'orderid is required' })
-      };
+    const shouldCreateEzeeFirst = Boolean(bodyData.createEzeeFirst) || !bodyData.orderid;
+
+    if (shouldCreateEzeeFirst) {
+      const { clientRequestId } = bodyData;
+
+      // Idempotency guard against browser/proxy retries for the same checkout click
+      if (clientRequestId) {
+        const existingMap = await getRequestMapping(clientRequestId);
+        if (existingMap?.reservationNo) {
+          console.log(`♻️ Returning existing ReservationNo ${existingMap.reservationNo} for clientRequestId: ${clientRequestId}`);
+          return {
+            statusCode: 200,
+            headers: CORS_HEADERS,
+            body: JSON.stringify({
+              success: true,
+              orderid: existingMap.reservationNo,
+              reservationNo: existingMap.reservationNo,
+              inventoryMode: existingMap.inventoryMode || 'REGULAR'
+            })
+          };
+        }
+      }
+
+      try {
+        const inserted = await insertEzeeBooking(bodyData);
+        const orderid = inserted.reservationNo;
+
+        const payloadToStore = {
+          ...bodyData,
+          orderid,
+          reservationNo: inserted.reservationNo,
+          inventoryMode: inserted.inventoryMode,
+          ezeeData: inserted.ezeeData,
+          isConfirmed: false,
+          status: 'PENDING_PAYMENT',
+          createdAt: new Date().toISOString()
+        };
+        delete payloadToStore.createEzeeFirst;
+
+        await savePendingBooking(orderid, payloadToStore);
+        await saveRequestMapping(clientRequestId, {
+          reservationNo: inserted.reservationNo,
+          inventoryMode: inserted.inventoryMode,
+          createdAt: payloadToStore.createdAt
+        });
+
+        console.log(`💾 Created eZee unconfirmed reservation & stored pending booking for Order/Res#: ${orderid}`);
+
+        return {
+          statusCode: 200,
+          headers: CORS_HEADERS,
+          body: JSON.stringify({
+            success: true,
+            orderid,
+            reservationNo: inserted.reservationNo,
+            inventoryMode: inserted.inventoryMode
+          })
+        };
+      } catch (insertErr) {
+        console.error('❌ Pre-payment eZee InsertBooking failed:', insertErr);
+        return {
+          statusCode: 400,
+          headers: CORS_HEADERS,
+          body: JSON.stringify({
+            success: false,
+            error: insertErr?.message || 'Unable to reserve room in PMS. Please check availability and try again.'
+          })
+        };
+      }
     }
 
+    // Legacy path (explicit orderid provided without createEzeeFirst)
+    const { orderid } = bodyData;
     const payloadToStore = {
       ...bodyData,
       isConfirmed: false,
@@ -372,6 +538,34 @@ export const handler = async (event) => {
     const amount = bodyData.amount || queryParams.amount;
 
     console.log(`🔀 Fiuu Return Request (Browser Redirect) for Order: ${orderid}, Status: ${status}, TranID: ${tranID}`);
+
+    // If user cancelled or failed at payment gateway on return redirect, mark FailBooking on pre-created reservation
+    if (orderid && status && status !== '00' && status !== '22') {
+      try {
+        const pending = await getPendingBooking(orderid);
+        if (pending && pending.reservationNo && !pending.isConfirmed && pending.status === 'PENDING_PAYMENT') {
+          const failReason = bodyData.error_desc || queryParams.error_desc || `Payment cancelled/failed on return (status ${status})`;
+          try {
+            await processEzeeBooking(
+              pending.hotelCode,
+              pending.apiKey,
+              pending.reservationNo,
+              pending.inventoryMode || 'REGULAR',
+              'FailBooking',
+              failReason
+            );
+          } catch (failErr) {
+            console.warn(`⚠️ Non-fatal FailBooking on return for ${orderid}:`, failErr?.message || failErr);
+          }
+          pending.status = 'PAYMENT_FAILED';
+          pending.lastError = failReason;
+          pending.failedAt = new Date().toISOString();
+          await savePendingBooking(orderid, pending);
+        }
+      } catch (err) {
+        console.warn(`Non-fatal return cleanup error for ${orderid}:`, err?.message || err);
+      }
+    }
 
     // Build query string with all parameters for /payment-return
     const redirectParams = new URLSearchParams();
@@ -467,6 +661,34 @@ export const handler = async (event) => {
       }
     } else {
       console.log(`ℹ️ Order ${orderid} payment status was not '00' (Received: ${status})`);
+      // If Fiuu reports a failed/cancelled payment (not pending '22') for a pre-created eZee reservation, mark FailBooking in eZee
+      if (status && status !== '22') {
+        try {
+          const pending = await getPendingBooking(orderid);
+          if (pending && pending.reservationNo && !pending.isConfirmed && pending.status !== 'CONFIRMED' && pending.status !== 'PAYMENT_FAILED') {
+            const failReason = bodyData.error_desc || `Payment failed at gateway (status ${status})`;
+            try {
+              await processEzeeBooking(
+                pending.hotelCode,
+                pending.apiKey,
+                pending.reservationNo,
+                pending.inventoryMode || 'REGULAR',
+                'FailBooking',
+                failReason
+              );
+            } catch (failErr) {
+              console.warn(`⚠️ Non-fatal FailBooking error for ${orderid}:`, failErr?.message || failErr);
+            }
+            pending.status = 'PAYMENT_FAILED';
+            pending.lastError = failReason;
+            pending.fiuuPayment = bodyData;
+            pending.failedAt = new Date().toISOString();
+            await savePendingBooking(orderid, pending);
+          }
+        } catch (err) {
+          console.warn(`Non-fatal error recording failed payment for ${orderid}:`, err?.message || err);
+        }
+      }
     }
 
     // Fiuu requires EXACTLY "CB_OK" response to confirm receipt of IPN

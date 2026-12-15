@@ -131,6 +131,7 @@ const PaymentReturn = () => {
         if (resData.hotelCode) {
           setPendingBooking(prev => prev || {
             orderid: activeOrderid,
+            reservationNo: resData.reservationNo || (String(activeOrderid).startsWith('RES') ? activeOrderid : null),
             hotelCode: resData.hotelCode,
             hotelName: resData.hotelName,
             bookingPayload: resData.bookingPayload,
@@ -395,6 +396,55 @@ const PaymentReturn = () => {
     setBookingLoading(true);
     setBookingError(null);
     try {
+      // Option 1 safeguard: if a ReservationNo already exists (e.g. orderid is RES...), confirm it via ProcessBooking instead of creating a duplicate
+      const preCreatedResNo = pendingBooking?.reservationNo || (String(activeOrderid || '').startsWith('RES') ? String(activeOrderid) : null);
+
+      if (preCreatedResNo) {
+        const inventoryMode = pendingBooking?.inventoryMode || 'REGULAR';
+        const processData = {
+          Action: 'ConfirmBooking',
+          ReservationNo: String(preCreatedResNo),
+          Inventory_Mode: String(inventoryMode),
+          Error_Text: ''
+        };
+        const processUrl = `/ezee-api/booking/reservation_api/listing.php?request_type=ProcessBooking&HotelCode=${encodeURIComponent(effectiveHotelCode)}&APIKey=${encodeURIComponent(effectiveApiKey)}&Process_Data=${encodeURIComponent(JSON.stringify(processData))}`;
+        const processRes = await axios.get(processUrl);
+        console.log('✅ eZee ProcessBooking (Confirming pre-created Reservation) Response:', processRes?.data);
+        setBookingLoading(false);
+
+        const procData = processRes?.data;
+        const procErr = (Array.isArray(procData) && procData[0]?.['Error Details'])
+          || procData?.['Error Details']
+          || (procData?.result && String(procData.result).toLowerCase() === 'error' ? procData : null);
+
+        if (procErr) {
+          setBookingError(typeof procErr === 'object' ? JSON.stringify(procErr) : String(procErr));
+          return;
+        }
+
+        try {
+          sessionStorage.removeItem('cobnb_pending_booking');
+        } catch (_) { }
+
+        navigate('/booking-confirmation', {
+          state: {
+            booking: {
+              ReservationNo: preCreatedResNo,
+              ReservationGuarantee: 'Confirm Booking',
+              Confirmed_Type: '1',
+              isPaid: true,
+              paymentStatus: 'PAID'
+            },
+            bookingPayload,
+            bookingData,
+            paymentData,
+            room: pendingBooking?.room,
+            hotelName: pendingBooking?.hotelName
+          }
+        });
+        return;
+      }
+
       console.log('🚀 Calling eZee InsertBooking API:');
       console.log('HotelCode:', effectiveHotelCode);
       console.log('APIKey:', effectiveApiKey ? `${effectiveApiKey.slice(0, 4)}...${effectiveApiKey.slice(-4)}` : '(EMPTY)');

@@ -8,6 +8,7 @@ import { md5 } from '../../../utility/md5';
 import { COUNTRY_CODES, POPULAR_COUNTRY_ISOS } from '../../../constants/countryCodes';
 import { FIUU_WEBHOOK_URL, FIUU_API_BASE } from '../../../constants/appconstant';
 import { calculateNightCount, buildEzeeRoomDetails } from '../../../utility/ezeeBookingHelper';
+import { validateAndCalculatePromo } from '../../../utility/promoCodeHelper';
 
 // Validation helpers for Tourism Tax identity check
 const isLeapYear = (year) => (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
@@ -276,11 +277,7 @@ const HotelCheckout = () => {
     ? validateMalaysianIC(idNumber)
     : validatePassportNumber(idNumber);
 
-  // Promo Code Validation & Calculation:
-  // Handles all 3 types:
-  // 1. Flat Off (FLAT Rate)
-  // 2. Percentage Off (Percentage)
-  // 3. Night Extra (No. Of Nights)
+  // Promo Code Validation & Calculation (supports all 5 types + min/max nights)
   const handleApplyPromo = async () => {
     const code = promoCode.trim().toUpperCase();
     if (!code) return;
@@ -293,108 +290,25 @@ const HotelCheckout = () => {
       const promoList = (res?.data?.code === 3000 && Array.isArray(res.data.data)) ? res.data.data : [];
 
       const match = promoList.find(p => (p.Promo_Code || '').trim().toUpperCase() === code);
+      const effectiveNights = calculateNightCount(checkInDate, checkOutDate, nightCount);
 
-      if (!match) {
-        setPromoError('Invalid coupon code. Please verify and try again.');
-        setIsApplying(false);
-        return;
-      }
-
-      // 1. Expiration & Validity Dates Check (From_Date, To_Date, DateExpired)
-      const todayStr = new Date().toISOString().split('T')[0];
-      const expiry = match.DateExpired || match.To_Date;
-      if (expiry && todayStr > expiry) {
-        setPromoError(`This promo code expired on ${expiry}.`);
-        setIsApplying(false);
-        return;
-      }
-      if (match.From_Date && todayStr < match.From_Date) {
-        setPromoError(`This promo code is only valid starting from ${match.From_Date}.`);
-        setIsApplying(false);
-        return;
-      }
-
-      // 2. Minimum Stay Validation (Minimum_Required_Qty)
-      const parsedNights = Math.max(1, parseInt(nightCount, 10) || 1);
-      if (match.Minimum_Required_Qty) {
-        const minNights = parseInt(match.Minimum_Required_Qty, 10);
-        if (minNights > 0 && parsedNights < minNights) {
-          setPromoError(`This promo code requires a minimum stay of ${minNights} nights (current stay: ${parsedNights} night${parsedNights > 1 ? 's' : ''}).`);
-          setIsApplying(false);
-          return;
-        }
-      }
-
-      // 3. Property / Building Validation
-      if (Array.isArray(match.Building_Name) && match.Building_Name.length > 0 && hotelName) {
-        const matchesBuilding = match.Building_Name.some(b => {
-          const bName = typeof b === 'object' ? b.display_value : String(b);
-          return bName && (hotelName.toLowerCase().includes(bName.toLowerCase()) || bName.toLowerCase().includes(hotelName.toLowerCase()));
-        });
-        if (!matchesBuilding) {
-          const validBuildings = match.Building_Name.map(b => (typeof b === 'object' ? b.display_value : b)).join(', ');
-          setPromoError(`This promo code is only valid for: ${validBuildings}.`);
-          setIsApplying(false);
-          return;
-        }
-      }
-
-      // 4. Calculate Discount based on Promotion_Type1:
-      // - FLAT Rate
-      // - Percentage
-      // - No. Of Nights
-      const promoType = (match.Promotion_Type1 || '').trim();
-      let calculatedDiscount = 0;
-      let badgeLabel = '';
-      let typeLabel = '';
-      let promoDesc = '';
-
-      const numericSubtotal = parseFloat(subtotal) || 0;
-
-      // TYPE 1: Flat Off
-      if (promoType.toLowerCase().includes('flat')) {
-        typeLabel = 'Flat Rate Off';
-        const flatVal = parseFloat(match.Flat_Rate_Discount || 0);
-        calculatedDiscount = Math.min(numericSubtotal, flatVal);
-        badgeLabel = `Flat ${currencySign} ${flatVal.toFixed(2)} Off`;
-        promoDesc = `Flat reduction of ${currencySign} ${flatVal.toFixed(2)} applied directly to your booking.`;
-      }
-      // TYPE 2: Percentage Off
-      else if (promoType.toLowerCase().includes('percent')) {
-        typeLabel = 'Percentage Discount';
-        const pctVal = parseFloat(match.Percent_Discount || 0);
-        calculatedDiscount = (numericSubtotal * pctVal) / 100;
-        badgeLabel = `${pctVal}% Off Total`;
-        promoDesc = `${pctVal}% discount applied across ${numRooms || 1} room(s) for ${parsedNights} night(s).`;
-      }
-      // TYPE 3: Night Extra / Free Night Stay
-      else if (promoType.toLowerCase().includes('night')) {
-        typeLabel = 'Free Night Stay';
-        const freeNights = parseInt(match.Number_of_Free_Nights || 1, 10);
-        const pricePerNight = numericSubtotal / parsedNights;
-        const applicableFreeNights = Math.min(freeNights, parsedNights);
-        calculatedDiscount = pricePerNight * applicableFreeNights;
-        badgeLabel = `${applicableFreeNights} Night${applicableFreeNights > 1 ? 's' : ''} Free!`;
-        promoDesc = `Get ${applicableFreeNights} complimentary night${applicableFreeNights > 1 ? 's' : ''} on your ${parsedNights}-night reservation.`;
-      } else {
-        typeLabel = 'Special Offer';
-        calculatedDiscount = 0;
-        badgeLabel = 'Offer Applied';
-        promoDesc = match.Title || 'Special offer applied.';
-      }
-
-      setAppliedPromoData({
-        code: match.Promo_Code || code,
-        title: match.Title || badgeLabel,
-        type: typeLabel,
-        rawType: promoType,
-        discountAmount: calculatedDiscount.toFixed(2),
-        badgeLabel: badgeLabel,
-        description: promoDesc,
-        expiryDate: match.DateExpired || match.To_Date || '',
-        fromDate: match.From_Date || '',
-        fullPromo: match
+      const validation = validateAndCalculatePromo({
+        match,
+        code,
+        nights: effectiveNights,
+        numRooms: parsedRooms,
+        subtotal,
+        currencySign,
+        hotelName
       });
+
+      if (!validation.valid) {
+        setPromoError(validation.error);
+        setIsApplying(false);
+        return;
+      }
+
+      setAppliedPromoData(validation.promoData);
       setPromoApplied(true);
       setPromoError(null);
     } catch (err) {
@@ -591,16 +505,11 @@ const HotelCheckout = () => {
       paymenttypeunkid: ''
     };
 
-    // 3. Fiuu Live Credentials
+    // 3. Fiuu Live Credentials & Pre-Payment Reservation Creation (Order ID = eZee ReservationNo)
     const merchantID = 'JPcobnb04';
     const verifyKey = 'f770471ee945b098e4d05e3e0414e08d';
-    const secretKey = '896b404449b3651d3ef4f491c3984aaf';
 
-    const orderid = 'COBNB-' + Date.now();
     const formattedAmount = (parseFloat(totalPrice) || 0).toFixed(2);
-    // vcode = md5(amount + merchantID + orderid + verify_key)
-    const vcode = md5(formattedAmount + merchantID + orderid + verifyKey);
-
     const billName = `${formData.firstName} ${formData.lastName}`.trim() || 'CoBnb Guest';
     const cleanMobile = formData.mobile.replace(/^0+/, '');
     const billMobile = `${formData.countryCode || '+60'}${cleanMobile}`.replace(/\s+/g, '');
@@ -620,8 +529,11 @@ const HotelCheckout = () => {
       roomrateunkid: resolvedRoomRateId
     };
 
-    const pendingBookingRecord = {
-      orderid,
+    const clientRequestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const pendingInitPayload = {
+      createEzeeFirst: true,
+      clientRequestId,
       amount: formattedAmount,
       currency: currencySign || 'MYR',
       hotelCode: resolvedHotelCode,
@@ -640,44 +552,71 @@ const HotelCheckout = () => {
       createdAt: new Date().toISOString()
     };
 
+    // Call AWS Lambda /pending-booking to create tentative eZee booking & get ReservationNo (RES...) as Fiuu orderid
+    const primarySaveUrl = `${FIUU_API_BASE}/pending-booking`;
+    let createdOrderRes = null;
+    let initErrorMsg = null;
+
+    try {
+      const res = await axios.post(primarySaveUrl, pendingInitPayload, {
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 15000
+      });
+      if (res.data?.success && res.data?.orderid) {
+        createdOrderRes = res.data;
+        console.log('✅ eZee Reservation & S3 Pending Booking created for Order/Res#:', createdOrderRes.orderid);
+      } else {
+        initErrorMsg = res.data?.error || 'Could not initialize reservation in PMS.';
+      }
+    } catch (saveErr) {
+      if (saveErr?.response?.data?.error) {
+        initErrorMsg = saveErr.response.data.error;
+      } else if (primarySaveUrl.startsWith('http')) {
+        console.warn('⚠️ Notice: Primary /pending-booking failed at network/CORS layer, attempting fallback proxy:', saveErr?.message || saveErr);
+        try {
+          const fallbackRes = await axios.post('/fiuu-webhook/pending-booking', pendingInitPayload, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 15000
+          });
+          if (fallbackRes.data?.success && fallbackRes.data?.orderid) {
+            createdOrderRes = fallbackRes.data;
+            console.log('✅ eZee Reservation & S3 Pending Booking created via fallback proxy for Order/Res#:', createdOrderRes.orderid);
+          } else {
+            initErrorMsg = fallbackRes.data?.error || 'Could not initialize reservation in PMS.';
+          }
+        } catch (fallbackErr) {
+          initErrorMsg = fallbackErr?.response?.data?.error || fallbackErr?.message || 'Connection error while reserving room.';
+        }
+      } else {
+        initErrorMsg = saveErr?.message || 'Connection error while reserving room.';
+      }
+    }
+
+    if (!createdOrderRes?.orderid) {
+      setSubmitting(false);
+      alert(initErrorMsg || 'Unable to register your reservation before payment. Please check availability and try again.');
+      return;
+    }
+
+    const orderid = String(createdOrderRes.orderid).trim();
+    const reservationNo = String(createdOrderRes.reservationNo || orderid).trim();
+    // vcode = md5(amount + merchantID + orderid + verify_key) using eZee ReservationNo as orderid
+    const vcode = md5(formattedAmount + merchantID + orderid + verifyKey);
+
+    const pendingBookingRecord = {
+      ...pendingInitPayload,
+      orderid,
+      reservationNo,
+      inventoryMode: createdOrderRes.inventoryMode || 'REGULAR'
+    };
+    delete pendingBookingRecord.createEzeeFirst;
+
     // Save pending booking details in sessionStorage and localStorage
     try {
       sessionStorage.setItem('cobnb_pending_booking', JSON.stringify(pendingBookingRecord));
       localStorage.setItem(`cobnb_booking_${orderid}`, JSON.stringify(pendingBookingRecord));
       localStorage.setItem('cobnb_last_orderid', orderid);
     } catch (_) { }
-
-    // Save pending booking to AWS Lambda Webhook Service (persists in S3)
-    const primarySaveUrl = `${FIUU_API_BASE}/pending-booking`;
-    let savedToBackend = false;
-    try {
-      await axios.post(primarySaveUrl, pendingBookingRecord, {
-        headers: { 'Content-Type': 'application/json' },
-        timeout: 8000
-      });
-      savedToBackend = true;
-      console.log('✅ Pending booking saved to AWS webhook service for Order:', orderid);
-    } catch (saveErr) {
-      console.warn('⚠️ Notice: Could not save pending booking to primary URL, attempting fallback:', saveErr);
-      if (primarySaveUrl.startsWith('http')) {
-        try {
-          await axios.post('/fiuu-webhook/pending-booking', pendingBookingRecord, {
-            headers: { 'Content-Type': 'application/json' },
-            timeout: 8000
-          });
-          savedToBackend = true;
-          console.log('✅ Pending booking saved via fallback proxy for Order:', orderid);
-        } catch (fallbackErr) {
-          console.error('❌ Fallback save also failed:', fallbackErr);
-        }
-      }
-    }
-
-    if (!savedToBackend) {
-      setSubmitting(false);
-      alert('Unable to register your booking session before payment. Please check your internet connection and try again.');
-      return;
-    }
 
     console.group('%c💳 Initiating Fiuu Payment Gateway', 'color: #3b82f6; font-size: 14px; font-weight: bold;');
     console.log('Merchant ID:', merchantID);
@@ -1091,6 +1030,11 @@ const HotelCheckout = () => {
                             {appliedPromoData.expiryDate && (
                               <span style={{ fontSize: '10px', fontWeight: '600', background: 'rgba(255, 255, 255, 0.5)', color: 'var(--color-text-muted)', padding: '2px 8px', borderRadius: '10px' }}>
                                 Expires: {appliedPromoData.expiryDate}
+                              </span>
+                            )}
+                            {(appliedPromoData.minNights || appliedPromoData.maxNights) && (
+                              <span style={{ fontSize: '10px', fontWeight: '600', background: 'rgba(255, 255, 255, 0.5)', color: 'var(--color-text-muted)', padding: '2px 8px', borderRadius: '10px' }}>
+                                Stay: {appliedPromoData.minNights || 1}–{appliedPromoData.maxNights || '∞'} nights
                               </span>
                             )}
                           </div>
