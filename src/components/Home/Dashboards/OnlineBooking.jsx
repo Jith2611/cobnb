@@ -99,7 +99,12 @@ const OnlineBooking = () => {
       return;
     }
 
-    navigate('/hotel-availability', {
+    const params = new URLSearchParams();
+    if (item?.ID) params.set('buildingId', String(item.ID));
+    if (hotelName) params.set('buildingName', String(hotelName));
+    const targetUrl = params.toString() ? `/hotel-availability?${params.toString()}` : '/hotel-availability';
+
+    navigate(targetUrl, {
       state: {
         hotelCode,
         apiKey,

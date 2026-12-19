@@ -222,22 +222,108 @@ const getNightDates = (checkInStr, checkOutStr) => {
   return dates;
 };
 
+// Matches Zoho All_Cobnb_Rate_Plans records for each night of stay and computes total/average strictly from Zoho
+const computeZohoStayRates = (stayNights, buildingRatePlans, matchRoomFn) => {
+  const roomRatesForStay = [];
+  stayNights.forEach(nightDate => {
+    const matchedPlan = buildingRatePlans.find(rp => matchRoomFn(rp) && rp.Date_field === nightDate);
+    if (matchedPlan) {
+      const parsedRate = parseFloat(matchedPlan.Base_Rate);
+      if (
+        matchedPlan.Base_Rate !== undefined &&
+        matchedPlan.Base_Rate !== null &&
+        String(matchedPlan.Base_Rate).trim() !== '' &&
+        !isNaN(parsedRate) &&
+        parsedRate > 0
+      ) {
+        roomRatesForStay.push({
+          date: nightDate,
+          rate: parsedRate,
+          baseRateStr: matchedPlan.Base_Rate,
+          planId: matchedPlan.ID,
+          roomType: matchedPlan.Room_Type?.display_value || ''
+        });
+      }
+    }
+  });
+
+  const hasCompleteZohoRates = stayNights.length > 0 && roomRatesForStay.length === stayNights.length;
+  let zohoTotalPrice = null;
+  let zohoAvgPrice = null;
+  if (hasCompleteZohoRates) {
+    zohoTotalPrice = roomRatesForStay.reduce((sum, r) => sum + r.rate, 0);
+    zohoAvgPrice = (zohoTotalPrice / roomRatesForStay.length).toFixed(2);
+  }
+
+  return { roomRatesForStay, hasCompleteZohoRates, zohoTotalPrice, zohoAvgPrice };
+};
+
+const parseImageSequence = (seqVal) => {
+  if (seqVal === undefined || seqVal === null) return Number.MAX_SAFE_INTEGER;
+  const trimmed = String(seqVal).trim();
+  if (!trimmed) return Number.MAX_SAFE_INTEGER;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : Number.MAX_SAFE_INTEGER;
+};
+
 const getTodayYMD = () => formatDateToYMD(new Date());
+
+const DEFAULT_HOTEL_IMAGE = 'https://images.unsplash.com/photo-1566073771259-6a8506099945?ixlib=rb-4.0.3&auto=format&fit=crop&w=1200&q=80';
+
+const parseHotelQueryParams = (search) => {
+  const params = new URLSearchParams(search || '');
+  const buildingId = (
+    params.get('buildingId') ||
+    params.get('building_id') ||
+    params.get('buildingid') ||
+    params.get('id') ||
+    ''
+  ).trim();
+  const buildingName = (
+    params.get('buildingName') ||
+    params.get('building_name') ||
+    params.get('buildingname') ||
+    params.get('hotelName') ||
+    params.get('hotel_name') ||
+    ''
+  ).trim();
+  return { buildingId, buildingName };
+};
+
+const doesHotelInfoMatchQuery = (info, query) => {
+  if (!info?.hotelCode || !info?.apiKey) return false;
+  if (query.buildingId) {
+    return String(info.buildingId || '').trim() === String(query.buildingId).trim();
+  }
+  if (query.buildingName) {
+    return String(info.hotelName || '').trim().toLowerCase() === String(query.buildingName).trim().toLowerCase();
+  }
+  return true;
+};
+
+const extractBuildingImageUrl = (building) => {
+  const img = building?.Mobile_App_Image;
+  if (!img) return '';
+  return img.url || img.value || (typeof img === 'string' ? img : '');
+};
 
 const HotelAvailability = () => {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Retrieve state or restore from sessionStorage
+  // Retrieve state, URL query params, or matching sessionStorage
   const navState = location.state || {};
+  const urlQuery = parseHotelQueryParams(location.search);
+  const hasUrlQuery = Boolean(urlQuery.buildingId || urlQuery.buildingName);
+
   const [savedHotelInfo, setSavedHotelInfo] = useState(() => {
-    if (navState.hotelCode && navState.apiKey) {
+    if (navState.hotelCode && navState.apiKey && doesHotelInfoMatchQuery(navState, urlQuery)) {
       const info = {
         hotelCode: navState.hotelCode,
         apiKey: navState.apiKey,
-        hotelName: navState.hotelName || '',
+        hotelName: navState.hotelName || urlQuery.buildingName || '',
         buildingImage: navState.buildingImage || '',
-        buildingId: navState.buildingId || ''
+        buildingId: navState.buildingId || urlQuery.buildingId || ''
       };
       try {
         sessionStorage.setItem('cobnb_hotel_selection', JSON.stringify(info));
@@ -247,13 +333,33 @@ const HotelAvailability = () => {
       return info;
     }
     try {
-      const stored = sessionStorage.getItem('cobnb_hotel_selection');
-      if (stored) return JSON.parse(stored);
+      const raw = sessionStorage.getItem('cobnb_hotel_selection');
+      if (raw) {
+        const stored = JSON.parse(raw);
+        if (doesHotelInfoMatchQuery(stored, urlQuery)) {
+          return stored;
+        }
+      }
     } catch (e) {
       /* ignore */
     }
     return {};
   });
+
+  const [resolvingBuilding, setResolvingBuilding] = useState(() => {
+    const initialHasCredentials = Boolean(
+      (navState.hotelCode && navState.apiKey && doesHotelInfoMatchQuery(navState, urlQuery))
+    );
+    if (initialHasCredentials) return false;
+    try {
+      const raw = sessionStorage.getItem('cobnb_hotel_selection');
+      if (raw && doesHotelInfoMatchQuery(JSON.parse(raw), urlQuery)) {
+        return false;
+      }
+    } catch (_) { }
+    return hasUrlQuery;
+  });
+  const [buildingResolveError, setBuildingResolveError] = useState(null);
 
   const { hotelCode, apiKey, hotelName, buildingImage, buildingId } = savedHotelInfo;
 
@@ -277,12 +383,182 @@ const HotelAvailability = () => {
   const [previewGallery, setPreviewGallery] = useState(null);
   const [previewImageLoading, setPreviewImageLoading] = useState(true);
   const [effectiveHotelImage, setEffectiveHotelImage] = useState(
-    buildingImage || 'https://images.unsplash.com/photo-1566073771259-6a8506099945?ixlib=rb-4.0.3&auto=format&fit=crop&w=1200&q=80'
+    buildingImage || DEFAULT_HOTEL_IMAGE
   );
   const [amenitiesModalData, setAmenitiesModalData] = useState(null);
   const [unitImagesData, setUnitImagesData] = useState([]);
   const [cobnbRatePlans, setCobnbRatePlans] = useState([]);
   const [availableRateDateRange, setAvailableRateDateRange] = useState(null);
+
+  // Resolve hotel credentials from Zoho All_Building_Report when opened directly via URL params
+  useEffect(() => {
+    let cancelled = false;
+
+    const resolveFromRouteOrUrl = async () => {
+      const query = parseHotelQueryParams(location.search);
+      const state = location.state || {};
+      const queryProvided = Boolean(query.buildingId || query.buildingName);
+
+      // 1. Use navigation state if available and matching URL query params
+      if (state.hotelCode && state.apiKey && doesHotelInfoMatchQuery(state, query)) {
+        const info = {
+          hotelCode: state.hotelCode,
+          apiKey: state.apiKey,
+          hotelName: state.hotelName || query.buildingName || '',
+          buildingImage: state.buildingImage || '',
+          buildingId: state.buildingId || query.buildingId || ''
+        };
+        try {
+          sessionStorage.setItem('cobnb_hotel_selection', JSON.stringify(info));
+        } catch (_) { }
+        if (!cancelled) {
+          setSavedHotelInfo(info);
+          setEffectiveHotelImage(info.buildingImage || DEFAULT_HOTEL_IMAGE);
+          setBuildingResolveError(null);
+          setResolvingBuilding(false);
+        }
+        return;
+      }
+
+      // 2. Check sessionStorage (only if it matches URL query params or no URL params were given)
+      try {
+        const raw = sessionStorage.getItem('cobnb_hotel_selection');
+        if (raw) {
+          const stored = JSON.parse(raw);
+          if (doesHotelInfoMatchQuery(stored, query)) {
+            if (!cancelled) {
+              setSavedHotelInfo(stored);
+              setEffectiveHotelImage(stored.buildingImage || DEFAULT_HOTEL_IMAGE);
+              setBuildingResolveError(null);
+              setResolvingBuilding(false);
+            }
+            return;
+          }
+        }
+      } catch (_) { }
+
+      // 3. No query params and no matching state/sessionStorage -> show selector prompt
+      if (!queryProvided) {
+        if (!cancelled) {
+          setSavedHotelInfo({});
+          setResolvingBuilding(false);
+        }
+        return;
+      }
+
+      // 4. Opened directly via URL with buildingId / buildingName -> fetch building config from Zoho
+      if (!cancelled) {
+        setResolvingBuilding(true);
+        setBuildingResolveError(null);
+        setSavedHotelInfo({});
+        setResults([]);
+        setError(null);
+      }
+
+      try {
+        let matchedBuilding = null;
+
+        if (query.buildingId) {
+          try {
+            const byIdRes = await zohoAxios.get(
+              `/zoho-api/api/v2/brandontan18/housekeeping-system/report/All_Building_Report?ID=${encodeURIComponent(query.buildingId)}`
+            );
+            const list = Array.isArray(byIdRes?.data?.data) ? byIdRes.data.data : [];
+            matchedBuilding = list.find(b => String(b.ID) === String(query.buildingId)) || list[0] || null;
+          } catch (_) {
+            // Fall through to general report lookup
+          }
+        }
+
+        if (!matchedBuilding) {
+          const activeRes = await zohoAxios.get(
+            `/zoho-api/api/v2/brandontan18/housekeeping-system/report/All_Building_Report?Booking_Engine_Active=true`
+          );
+          let buildings = Array.isArray(activeRes?.data?.data) ? activeRes.data.data : [];
+
+          if (query.buildingId) {
+            matchedBuilding = buildings.find(b => String(b.ID) === String(query.buildingId)) || null;
+          }
+
+          if (!matchedBuilding && query.buildingName) {
+            const targetName = query.buildingName.toLowerCase();
+            matchedBuilding =
+              buildings.find(b => (b.Building_Name || '').trim().toLowerCase() === targetName) ||
+              buildings.find(b => {
+                const bName = (b.Building_Name || '').trim().toLowerCase();
+                return bName && (bName.includes(targetName) || targetName.includes(bName));
+              }) ||
+              null;
+
+            if (!matchedBuilding) {
+              const allRes = await zohoAxios.get(
+                `/zoho-api/api/v2/brandontan18/housekeeping-system/report/All_Building_Report`
+              );
+              buildings = Array.isArray(allRes?.data?.data) ? allRes.data.data : [];
+              matchedBuilding =
+                buildings.find(b => (b.Building_Name || '').trim().toLowerCase() === targetName) ||
+                buildings.find(b => {
+                  const bName = (b.Building_Name || '').trim().toLowerCase();
+                  return bName && (bName.includes(targetName) || targetName.includes(bName));
+                }) ||
+                null;
+            }
+          }
+        }
+
+        if (cancelled) return;
+
+        if (!matchedBuilding) {
+          setBuildingResolveError(
+            `Property "${query.buildingName || query.buildingId}" was not found. Please select a property from Online Booking.`
+          );
+          return;
+        }
+
+        const resolvedCode = matchedBuilding.Ezee_Hotel_ID ? String(matchedBuilding.Ezee_Hotel_ID).trim() : '';
+        const resolvedKey = matchedBuilding.Ezee_Key ? String(matchedBuilding.Ezee_Key).trim() : '';
+        const resolvedName = matchedBuilding.Building_Name || query.buildingName || '';
+        const resolvedImage = extractBuildingImageUrl(matchedBuilding);
+        const resolvedId = matchedBuilding.ID ? String(matchedBuilding.ID) : (query.buildingId || '');
+
+        if (!resolvedCode || !resolvedKey) {
+          setBuildingResolveError(
+            `eZee Hotel Code or API Key is not configured for ${resolvedName || 'this building'}.`
+          );
+          return;
+        }
+
+        const resolvedInfo = {
+          hotelCode: resolvedCode,
+          apiKey: resolvedKey,
+          hotelName: resolvedName,
+          buildingImage: resolvedImage,
+          buildingId: resolvedId
+        };
+
+        try {
+          sessionStorage.setItem('cobnb_hotel_selection', JSON.stringify(resolvedInfo));
+        } catch (_) { }
+
+        setSavedHotelInfo(resolvedInfo);
+        setEffectiveHotelImage(resolvedImage || DEFAULT_HOTEL_IMAGE);
+      } catch (resolveErr) {
+        if (!cancelled) {
+          console.error('Error resolving building from URL params:', resolveErr);
+          setBuildingResolveError('Failed to load property details from URL parameters. Please select a property from Online Booking.');
+        }
+      } finally {
+        if (!cancelled) {
+          setResolvingBuilding(false);
+        }
+      }
+    };
+
+    resolveFromRouteOrUrl();
+    return () => {
+      cancelled = true;
+    };
+  }, [location.search, location.state]);
 
   // Fetch summary of All_Cobnb_Rate_Plans on load to determine available date ranges
   useEffect(() => {
@@ -456,7 +732,9 @@ const HotelAvailability = () => {
     const searchStartTime = Date.now();
 
     const ezeeUrl = `/ezee-api/booking/reservation_api/listing.php?request_type=RoomList&HotelCode=${hotelCode}&APIKey=${apiKey}&check_in_date=${check_in_date}&check_out_date=${check_out_date}&number_adults=${number_adults}&number_children=${number_children}&num_rooms=${num_rooms}&property_configuration_info=0&showtax=1&show_only_available_rooms=1&language=en&packagefor=DESKTOP&promotionfor=DESKTOP`;
-    const zohoReportUrl = `/zoho-api/api/v2/brandontan18/housekeeping-system/report/Room_Type_Mapping_Report`;
+    const zohoReportUrl = buildingId
+      ? `/zoho-api/api/v2/brandontan18/housekeeping-system/report/Room_Type_Mapping_Report?Building_Name.ID=${encodeURIComponent(buildingId)}`
+      : `/zoho-api/api/v2/brandontan18/housekeeping-system/report/Room_Type_Mapping_Report`;
     const buildingReportUrl = `/zoho-api/api/v2/brandontan18/housekeeping-system/report/All_Building_Report?Booking_Engine_Active=true`;
 
     try {
@@ -644,13 +922,14 @@ const HotelAvailability = () => {
 
       // Now combine the rooms:
       // Show room information from Zoho Creator report/Room_Type_Mapping_Report,
-      // and calculate pricing from Zoho All_Cobnb_Rate_Plans (or eZee fallback)!
+      // and calculate pricing strictly from Zoho All_Cobnb_Rate_Plans (never fall back to eZee price)
+      const stayNights = getNightDates(check_in_date, check_out_date);
       let combinedRooms = [];
 
       if (zohoMappings.length > 0) {
         // Base room list is determined by Zoho Creator mapping records
         combinedRooms = await Promise.all(zohoMappings.map(async (zRoom) => {
-          // Find matching eZee room entry for availability and price
+          // Find matching eZee room entry for availability and IDs
           const matchedEzee = ezeeRooms.find(e => {
             const idMatch = zRoom.Ezee_Room_Type_ID && String(e.roomtypeunkid) === String(zRoom.Ezee_Room_Type_ID);
             const nameMatch = zRoom.Ezee_Room_Type && e.Roomtype_Name && e.Roomtype_Name.trim().toLowerCase() === zRoom.Ezee_Room_Type.trim().toLowerCase();
@@ -660,48 +939,26 @@ const HotelAvailability = () => {
           // 1. Availability from eZee
           const availableRooms = matchedEzee ? (Number(matchedEzee.min_ava_rooms) || 0) : 0;
 
-          // 2. Stay nights calculation (e.g. check-in: 2027-01-27, check-out: 2027-01-29 => nights: 2027-01-27, 2027-01-28)
-          const stayNights = getNightDates(check_in_date, check_out_date);
-
-          // 3. Match Zoho All_Cobnb_Rate_Plans records for this room and each night of stay
-          const roomRatesForStay = [];
-          stayNights.forEach(nightDate => {
-            const matchedPlan = buildingRatePlans.find(rp => {
-              const rpRoomId = rp['Room_Type.ID'] || rp.Room_Type?.ID;
-              const rpRoomName = rp.Room_Type?.display_value;
-              const idMatch = rpRoomId && String(rpRoomId).trim() === String(zRoom.ID).trim();
-              const nameMatch = rpRoomName && (
-                (zRoom.Title && rpRoomName.trim().toLowerCase() === zRoom.Title.trim().toLowerCase()) ||
-                (zRoom.Room_Type && rpRoomName.trim().toLowerCase() === zRoom.Room_Type.trim().toLowerCase()) ||
-                (zRoom.Ezee_Room_Type && rpRoomName.trim().toLowerCase() === zRoom.Ezee_Room_Type.trim().toLowerCase())
-              );
-              return (idMatch || nameMatch) && rp.Date_field === nightDate;
-            });
-
-            if (matchedPlan) {
-              roomRatesForStay.push({
-                date: nightDate,
-                rate: parseFloat(matchedPlan.Base_Rate) || 0,
-                baseRateStr: matchedPlan.Base_Rate,
-                planId: matchedPlan.ID,
-                roomType: matchedPlan.Room_Type?.display_value || ''
-              });
-            }
+          // 2. Match Zoho All_Cobnb_Rate_Plans records for this room and each night of stay
+          const {
+            roomRatesForStay,
+            hasCompleteZohoRates,
+            zohoTotalPrice,
+            zohoAvgPrice
+          } = computeZohoStayRates(stayNights, buildingRatePlans, (rp) => {
+            const rpRoomId = rp['Room_Type.ID'] || rp.Room_Type?.ID;
+            const rpRoomName = rp.Room_Type?.display_value;
+            const idMatch = rpRoomId && String(rpRoomId).trim() === String(zRoom.ID).trim();
+            const nameMatch = rpRoomName && (
+              (zRoom.Title && rpRoomName.trim().toLowerCase() === zRoom.Title.trim().toLowerCase()) ||
+              (zRoom.Room_Type && rpRoomName.trim().toLowerCase() === zRoom.Room_Type.trim().toLowerCase()) ||
+              (zRoom.Ezee_Room_Type && rpRoomName.trim().toLowerCase() === zRoom.Ezee_Room_Type.trim().toLowerCase())
+            );
+            return idMatch || nameMatch;
           });
 
-          // Compute Zoho Base Rate total for the stay
-          let zohoTotalPrice = null;
-          let zohoAvgPrice = null;
-          if (roomRatesForStay.length > 0) {
-            zohoTotalPrice = roomRatesForStay.reduce((sum, r) => sum + r.rate, 0);
-            zohoAvgPrice = (zohoTotalPrice / roomRatesForStay.length).toFixed(2);
-          }
-
-          // Effective Price:
-          // 1. If Zoho Rate Plan has rates for the stay, prioritize Zoho Base Rate!
-          // 2. Otherwise fall back to eZee price
-          const ezeePrice = matchedEzee?.room_rates_info?.totalprice_inclusive_all || matchedEzee?.room_rates_info?.rack_rate || null;
-          const price = zohoTotalPrice !== null ? zohoTotalPrice.toFixed(2) : ezeePrice;
+          // Effective Price strictly from Zoho All_Cobnb_Rate_Plans (never fall back to eZee price)
+          const price = zohoTotalPrice !== null ? zohoTotalPrice.toFixed(2) : null;
           const currencySign = matchedEzee?.currency_sign || 'RM';
 
           // 3. Room Information strictly from Zoho Creator:
@@ -759,34 +1016,42 @@ const HotelAvailability = () => {
             return false;
           });
 
-          let roomImages = matchedUnitImages.map(img => {
-            let imageName = '';
-            const rawImg = img?.Image;
-            if (typeof rawImg === 'string') {
-              if (rawImg.includes('filepath=')) {
-                imageName = rawImg.split('filepath=')[1].split('&')[0];
-              } else {
-                imageName = rawImg.split('/').pop().split('?')[0];
+          const sortedUnitImages = [...matchedUnitImages].sort(
+            (a, b) => parseImageSequence(a?.SEQ) - parseImageSequence(b?.SEQ)
+          );
+
+          let roomImages = sortedUnitImages
+            .map(img => {
+              let imageName = '';
+              const rawImg = img?.Image;
+              if (typeof rawImg === 'string') {
+                if (rawImg.includes('filepath=')) {
+                  imageName = rawImg.split('filepath=')[1].split('&')[0];
+                } else {
+                  imageName = rawImg.split('/').pop().split('?')[0];
+                }
+              } else if (rawImg?.url) {
+                if (rawImg.url.includes('filepath=')) {
+                  imageName = rawImg.url.split('filepath=')[1].split('&')[0];
+                } else {
+                  imageName = rawImg.url.split('/').pop().split('?')[0];
+                }
               }
-            } else if (rawImg?.url) {
-              if (rawImg.url.includes('filepath=')) {
-                imageName = rawImg.url.split('filepath=')[1].split('&')[0];
-              } else {
-                imageName = rawImg.url.split('/').pop().split('?')[0];
+              if (imageName.startsWith('/')) {
+                imageName = imageName.substring(1);
               }
-            }
-            if (imageName.startsWith('/')) {
-              imageName = imageName.substring(1);
-            }
-            // Public image link format:
-            // "https://creatorapp.zohopublic.com/file" + zoho.appuri + "Unit_Images_by_Building_by_Room_Type_Report/" + img.ID + "/Image/image-download/AeFrT9vBX78Rh15vHXTq23ntJ1bZpAfjFK2XAfGqVQhSjxRar4b9TSyJCk1mDbjSmT8h4Pjgun29bnGyvskBv7TYGSD6DS6dUd27?filepath=/" + image_name
-            const public_image_link = `https://creatorapp.zohopublic.com/file/brandontan18/housekeeping-system/Unit_Images_by_Building_by_Room_Type_Report/${img.ID}/Image/image-download/AeFrT9vBX78Rh15vHXTq23ntJ1bZpAfjFK2XAfGqVQhSjxRar4b9TSyJCk1mDbjSmT8h4Pjgun29bnGyvskBv7TYGSD6DS6dUd27?filepath=/${imageName}`;
-            return {
-              image: public_image_link,
-              id: img.ID,
-              name: imageName
-            };
-          });
+              if (!imageName) return null;
+              // Public image link format:
+              // "https://creatorapp.zohopublic.com/file" + zoho.appuri + "Unit_Images_by_Building_by_Room_Type_Report/" + img.ID + "/Image/image-download/AeFrT9vBX78Rh15vHXTq23ntJ1bZpAfjFK2XAfGqVQhSjxRar4b9TSyJCk1mDbjSmT8h4Pjgun29bnGyvskBv7TYGSD6DS6dUd27?filepath=/" + image_name
+              const public_image_link = `https://creatorapp.zohopublic.com/file/brandontan18/housekeeping-system/Unit_Images_by_Building_by_Room_Type_Report/${img.ID}/Image/image-download/AeFrT9vBX78Rh15vHXTq23ntJ1bZpAfjFK2XAfGqVQhSjxRar4b9TSyJCk1mDbjSmT8h4Pjgun29bnGyvskBv7TYGSD6DS6dUd27?filepath=/${imageName}`;
+              return {
+                image: public_image_link,
+                id: img.ID,
+                name: imageName,
+                seq: img?.SEQ ?? ''
+              };
+            })
+            .filter(Boolean);
 
           // Fallback to building image from Zoho All_Building_Report if no unit images exist for this room
           if (roomImages.length === 0 && mobileAppImage) {
@@ -830,22 +1095,23 @@ const HotelAvailability = () => {
             max_adult_occupancy: adults,
             max_child_occupancy: children,
             dailyRates: roomRatesForStay,
-            hasZohoRates: roomRatesForStay.length > 0,
+            hasZohoRates: hasCompleteZohoRates,
             zohoTotalPrice: zohoTotalPrice !== null ? zohoTotalPrice.toFixed(2) : null,
             zohoAvgPrice: zohoAvgPrice,
             stayNightCount: stayNights.length,
             room_rates_info: {
               ...(matchedEzee?.room_rates_info || {}),
               totalprice_inclusive_all: price,
+              rack_rate: price,
               daily_rates: roomRatesForStay,
-              zoho_rate_plan: roomRatesForStay.length > 0
+              zoho_rate_plan: hasCompleteZohoRates
             },
             rawZoho: zRoom,
             rawEzee: matchedEzee
           };
         }));
       } else if (ezeeRooms.length > 0) {
-        // Fallback: If no Zoho mappings found for this property, show eZee rooms (without eZee images/amenities)
+        // Fallback: If no Zoho mappings found for this property, show eZee rooms (without eZee images/amenities or eZee price)
         combinedRooms = ezeeRooms.map((room) => {
           let roomImages = [];
           if (mobileAppImage) {
@@ -853,6 +1119,21 @@ const HotelAvailability = () => {
           } else if (effectiveHotelImage) {
             roomImages = [{ image: effectiveHotelImage }];
           }
+          const {
+            roomRatesForStay,
+            hasCompleteZohoRates,
+            zohoTotalPrice,
+            zohoAvgPrice
+          } = computeZohoStayRates(stayNights, buildingRatePlans, (rp) => {
+            const rpRoomName = rp.Room_Type?.display_value;
+            return Boolean(
+              rpRoomName && (
+                (room.Roomtype_Name && rpRoomName.trim().toLowerCase() === room.Roomtype_Name.trim().toLowerCase()) ||
+                (room.Room_Name && rpRoomName.trim().toLowerCase() === room.Room_Name.trim().toLowerCase())
+              )
+            );
+          });
+          const price = zohoTotalPrice !== null ? zohoTotalPrice.toFixed(2) : null;
           return {
             ...room,
             hotelcode: room.hotelcode || hotelCode,
@@ -862,7 +1143,19 @@ const HotelAvailability = () => {
             RoomImages: roomImages,
             room_main_image: roomImages[0]?.image || mobileAppImage,
             NewRoomAmenities: [],
-            price: room.room_rates_info?.totalprice_inclusive_all || room.room_rates_info?.rack_rate || null
+            dailyRates: roomRatesForStay,
+            hasZohoRates: hasCompleteZohoRates,
+            zohoTotalPrice: price,
+            zohoAvgPrice,
+            stayNightCount: stayNights.length,
+            price,
+            room_rates_info: {
+              ...(room.room_rates_info || {}),
+              totalprice_inclusive_all: price,
+              rack_rate: price,
+              daily_rates: roomRatesForStay,
+              zoho_rate_plan: hasCompleteZohoRates
+            }
           };
         });
       }
@@ -916,16 +1209,29 @@ const HotelAvailability = () => {
       checkAvailability();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hotelCode, apiKey]);
+  }, [hotelCode, apiKey, buildingId]);
+
+  if (resolvingBuilding) {
+    return (
+      <div style={{ minHeight: '100vh', padding: '100px 24px 60px', position: 'relative', background: 'var(--color-bg-main)' }}>
+        <HotelBookingLoadingOverlay
+          hotelName={urlQuery.buildingName || hotelName || 'Property'}
+          searchParams={searchParams}
+        />
+      </div>
+    );
+  }
 
   if (!hotelCode || !apiKey) {
     return (
       <div style={{ minHeight: '100vh', padding: '120px 24px', textAlign: 'center', background: 'var(--color-bg-main)', color: 'var(--color-text-main)' }}>
         <div style={{ maxWidth: '480px', margin: '0 auto', background: 'var(--color-bg-secondary)', padding: '36px', borderRadius: '16px', border: '1px solid var(--color-border)', boxShadow: 'var(--shadow-sm)' }}>
           <AlertCircle size={48} color="var(--color-accent)" style={{ marginBottom: '16px' }} />
-          <h2 style={{ fontFamily: 'var(--font-heading)', margin: '0 0 12px 0', fontSize: '22px' }}>No Hotel Selected</h2>
+          <h2 style={{ fontFamily: 'var(--font-heading)', margin: '0 0 12px 0', fontSize: '22px' }}>
+            {buildingResolveError ? 'Property Unavailable' : 'No Hotel Selected'}
+          </h2>
           <p style={{ color: 'var(--color-text-muted)', fontSize: '14px', lineHeight: '1.6', margin: '0 0 24px 0' }}>
-            Please select a property from the Online Booking page to check live availability and room information.
+            {buildingResolveError || 'Please select a property from the Online Booking page to check live availability and room information.'}
           </p>
           <button
             onClick={() => navigate('/online-booking')}
@@ -997,6 +1303,7 @@ const HotelAvailability = () => {
                   onChange={handleInputChange}
                   onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
                   style={{
+                    position: 'relative',
                     padding: '10px 38px 10px 14px',
                     borderRadius: '8px',
                     border: '1px solid var(--color-border)',
@@ -1025,6 +1332,7 @@ const HotelAvailability = () => {
                   onChange={handleInputChange}
                   onClick={(e) => { try { e.target.showPicker(); } catch (_) { } }}
                   style={{
+                    position: 'relative',
                     padding: '10px 38px 10px 14px',
                     borderRadius: '8px',
                     border: '1px solid var(--color-border)',
@@ -1100,8 +1408,10 @@ const HotelAvailability = () => {
           {results.map((room, idx) => {
             const amenities = Array.isArray(room.NewRoomAmenities) ? room.NewRoomAmenities : [];
             const price = room.price;
+            const hasValidPrice = price !== null && price !== undefined && parseFloat(price) > 0;
             const availableRooms = Number(room.min_ava_rooms) || 0;
             const isAvailable = availableRooms > 0;
+            const canBook = isAvailable && hasValidPrice;
 
             return (
               <div
@@ -1148,10 +1458,10 @@ const HotelAvailability = () => {
                       )}
                     </div>
 
-                    {/* Live Price linked from Zoho Rate Plans or eZee */}
+                    {/* Live Price strictly from Zoho All_Cobnb_Rate_Plans */}
                     <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                      <div style={{ fontSize: '22px', fontWeight: '800', color: 'var(--color-accent)', fontFamily: 'var(--font-heading)' }}>
-                        {price ? `${room.currency_sign || 'RM'} ${price}` : 'Price on request'}
+                      <div style={{ fontSize: '22px', fontWeight: '800', color: hasValidPrice ? 'var(--color-accent)' : 'var(--color-text-muted)', fontFamily: 'var(--font-heading)' }}>
+                        {hasValidPrice ? `${room.currency_sign || 'RM'} ${price}` : 'Price Unavailable'}
                       </div>
                       <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', textTransform: 'uppercase', marginTop: '2px', letterSpacing: '0.5px' }}>
                         {room.hasZohoRates ? (
@@ -1159,7 +1469,7 @@ const HotelAvailability = () => {
                             ({room.stayNightCount} night{room.stayNightCount > 1 ? 's' : ''})
                           </span>
                         ) : (
-                          <span>{price ? 'Total Price' : 'Rates'}</span>
+                          <span>{hasValidPrice ? 'Total Price' : 'No rate plan'}</span>
                         )}
                       </div>
                       {room.zohoAvgPrice && room.stayNightCount > 1 && (
@@ -1244,19 +1554,19 @@ const HotelAvailability = () => {
                     style={{
                       width: '100%',
                       padding: '14px',
-                      background: isAvailable ? 'var(--color-accent)' : 'var(--color-bg-main)',
-                      color: isAvailable ? '#fff' : 'var(--color-text-muted)',
-                      border: isAvailable ? 'none' : '1px solid var(--color-border)',
+                      background: canBook ? 'var(--color-accent)' : 'var(--color-bg-main)',
+                      color: canBook ? '#fff' : 'var(--color-text-muted)',
+                      border: canBook ? 'none' : '1px solid var(--color-border)',
                       borderRadius: '8px',
                       fontWeight: '700',
-                      cursor: isAvailable ? 'pointer' : 'not-allowed',
+                      cursor: canBook ? 'pointer' : 'not-allowed',
                       marginTop: '20px',
                       transition: 'all 0.2s',
                       textAlign: 'center'
                     }}
-                    disabled={!isAvailable}
+                    disabled={!canBook}
                     onClick={() => {
-                      if (isAvailable) {
+                      if (canBook) {
                         const start = new Date(searchParams.check_in_date);
                         const end = new Date(searchParams.check_out_date);
                         const nightCount = Math.max(1, Math.round((end - start) / (1000 * 60 * 60 * 24)));
@@ -1282,6 +1592,7 @@ const HotelAvailability = () => {
                             hotelCode: hotelCode,
                             apiKey: apiKey,
                             hotelName: hotelName || 'Hotel',
+                            buildingId: buildingId || room?.rawZoho?.['Building_Name.ID'] || room?.rawZoho?.Building_Name?.ID || '',
                             checkInDate: searchParams.check_in_date,
                             checkOutDate: searchParams.check_out_date,
                             adults: searchParams.number_adults,
@@ -1293,7 +1604,7 @@ const HotelAvailability = () => {
                       }
                     }}
                   >
-                    {isAvailable ? 'Book Room' : 'Sold Out'}
+                    {!isAvailable ? 'Sold Out' : (!hasValidPrice ? 'Price Unavailable' : 'Book Room')}
                   </button>
                 </div>
               </div>
@@ -1604,14 +1915,15 @@ const HotelAvailability = () => {
         [data-theme='dark'] input[type="date"] {
           color-scheme: dark !important;
         }
-        .cobnb-date-input::-webkit-calendar-picker-indicator {
+        input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator,
+        input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator:hover {
           position: absolute;
-          right: 0;
-          top: 0;
-          bottom: 0;
-          width: 40px;
+          inset: 0;
+          width: 100%;
           height: 100%;
+          margin: 0;
           opacity: 0 !important;
+          background: transparent !important;
           cursor: pointer;
           z-index: 2;
         }

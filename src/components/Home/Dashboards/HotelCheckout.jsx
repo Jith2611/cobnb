@@ -8,7 +8,7 @@ import { md5 } from '../../../utility/md5';
 import { COUNTRY_CODES, POPULAR_COUNTRY_ISOS } from '../../../constants/countryCodes';
 import { FIUU_WEBHOOK_URL, FIUU_API_BASE } from '../../../constants/appconstant';
 import { calculateNightCount, buildEzeeRoomDetails } from '../../../utility/ezeeBookingHelper';
-import { validateAndCalculatePromo } from '../../../utility/promoCodeHelper';
+import { validateAndCalculatePromo, checkPromoAlreadyAvailed } from '../../../utility/promoCodeHelper';
 
 // Validation helpers for Tourism Tax identity check
 const isLeapYear = (year) => (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
@@ -112,6 +112,7 @@ const HotelCheckout = () => {
   const [promoError, setPromoError] = useState(null);
   const [appliedPromoData, setAppliedPromoData] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const loggedPromoUsageKeyRef = React.useRef('');
 
   // Identity Verification for Tourism Tax (strictly in memory, not stored in database or S3)
   const [idNumber, setIdNumber] = useState('');
@@ -277,7 +278,7 @@ const HotelCheckout = () => {
     ? validateMalaysianIC(idNumber)
     : validatePassportNumber(idNumber);
 
-  // Promo Code Validation & Calculation (supports all 5 types + min/max nights)
+  // Promo Code Validation & Calculation (Status, To_Date, Building_Name, Ezee_Room_Type_Mapping, One_Time_Usable, min/max nights)
   const handleApplyPromo = async () => {
     const code = promoCode.trim().toUpperCase();
     if (!code) return;
@@ -285,6 +286,28 @@ const HotelCheckout = () => {
     setPromoError(null);
 
     try {
+      const savedHotelInfo = (() => {
+        try {
+          return JSON.parse(sessionStorage.getItem('cobnb_hotel_selection') || '{}');
+        } catch (_) {
+          return {};
+        }
+      })();
+      const resolvedBuildingId =
+        state.buildingId ||
+        room?.rawZoho?.['Building_Name.ID'] ||
+        room?.rawZoho?.Building_Name?.ID ||
+        savedHotelInfo.buildingId ||
+        '';
+      const resolvedZohoRoomId = room?.zohoId || room?.rawZoho?.ID || '';
+      const roomTypeNames = [
+        room?.Roomtype_Short_code,
+        room?.Roomtype_Name,
+        room?.Room_Name,
+        room?.rawZoho?.Ezee_Room_Type,
+        room?.rawZoho?.Title
+      ].filter(Boolean);
+
       // Fetch all promo codes directly from Promotion_Code_Online_Booking_Report
       const res = await zohoAxios.get('/zoho-api/api/v2/brandontan18/housekeeping-system/report/Promotion_Code_Online_Booking_Report');
       const promoList = (res?.data?.code === 3000 && Array.isArray(res.data.data)) ? res.data.data : [];
@@ -299,13 +322,36 @@ const HotelCheckout = () => {
         numRooms: parsedRooms,
         subtotal,
         currencySign,
-        hotelName
+        hotelName,
+        buildingId: resolvedBuildingId,
+        roomTypeMappingId: resolvedZohoRoomId,
+        roomTypeNames
       });
 
       if (!validation.valid) {
         setPromoError(validation.error);
         setIsApplying(false);
         return;
+      }
+
+      // If One_Time_Usable is true, verify email has not already availed this promo code
+      if (validation.promoData.oneTimeUsable) {
+        const guestEmail = formData.email.trim().toLowerCase();
+        if (!guestEmail) {
+          setPromoError('Please enter your email address in Guest Details above before applying this one-time promo code.');
+          setIsApplying(false);
+          return;
+        }
+        const usageCheck = await checkPromoAlreadyAvailed({
+          zohoAxios,
+          email: guestEmail,
+          code: validation.promoData.code
+        });
+        if (usageCheck.alreadyAvailed) {
+          setPromoError('You have already availed this promo code with this email address.');
+          setIsApplying(false);
+          return;
+        }
       }
 
       setAppliedPromoData(validation.promoData);
@@ -516,6 +562,59 @@ const HotelCheckout = () => {
     const billEmail = formData.email.trim() || 'guest@cobnb.com';
     const billDesc = `${room.Room_Name || 'Room Booking'} - ${hotelName || 'CoBnb'}`.slice(0, 95);
     const returnUrl = `${FIUU_API_BASE}/return`;
+
+    // Record promo code usage in Zoho Creator before creating pending reservation / redirecting to payment
+    if (promoApplied && appliedPromoData?.code) {
+      const promoUsageEmail = formData.email.trim().toLowerCase();
+      const promoUsageCode = String(appliedPromoData.code || promoCode || '').trim().toUpperCase();
+      const usageKey = `${promoUsageEmail}|${promoUsageCode}`;
+
+      // Guard against guest changing email after applying a One_Time_Usable promo code
+      if (appliedPromoData.oneTimeUsable) {
+        try {
+          const usageCheck = await checkPromoAlreadyAvailed({
+            zohoAxios,
+            email: promoUsageEmail,
+            code: promoUsageCode
+          });
+          if (usageCheck.alreadyAvailed) {
+            setPromoApplied(false);
+            setAppliedPromoData(null);
+            setPromoError('You have already availed this promo code with this email address.');
+            setSubmitting(false);
+            alert('You have already availed this promo code with this email address.');
+            return;
+          }
+        } catch (usageCheckErr) {
+          setSubmitting(false);
+          alert('Unable to verify one-time promo code eligibility. Please try again.');
+          console.error('One-time promo re-check error:', usageCheckErr);
+          return;
+        }
+      }
+
+      if (promoUsageEmail && promoUsageCode && loggedPromoUsageKeyRef.current !== usageKey) {
+        try {
+          const promoUsageRes = await zohoAxios.post(
+            '/zoho-api/api/v2/brandontan18/housekeeping-system/form/Promocode_Usage',
+            {
+              data: {
+                Email: promoUsageEmail,
+                Promocode: promoUsageCode
+              }
+            }
+          );
+          if (promoUsageRes?.data?.code === 3000) {
+            loggedPromoUsageKeyRef.current = usageKey;
+            console.log('✅ Promocode_Usage recorded in Zoho:', promoUsageRes.data);
+          } else {
+            console.warn('⚠️ Unexpected Promocode_Usage response:', promoUsageRes?.data);
+          }
+        } catch (promoUsageErr) {
+          console.error('⚠️ Failed to record Promocode_Usage in Zoho:', promoUsageErr?.response?.data || promoUsageErr?.message || promoUsageErr);
+        }
+      }
+    }
 
     // Clean, lightweight pending booking payload (avoids sending heavy raw arrays/HTML to prevent WAF issues)
     const cleanRoomData = {

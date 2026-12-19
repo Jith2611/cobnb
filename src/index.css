@@ -61,10 +61,10 @@
   color-scheme: light !important;
 }
 
-:root input[type="date"]::-webkit-calendar-picker-indicator,
-:root input[type="datetime-local"]::-webkit-calendar-picker-indicator,
-[data-theme='light'] input[type="date"]::-webkit-calendar-picker-indicator,
-[data-theme='light'] input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+:root input[type="date"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator,
+:root input[type="datetime-local"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator,
+[data-theme='light'] input[type="date"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator,
+[data-theme='light'] input[type="datetime-local"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator {
   filter: none !important;
   cursor: pointer;
   opacity: 0.85 !important;
@@ -75,16 +75,31 @@
   color-scheme: dark !important;
 }
 
-[data-theme='dark'] input[type="date"]::-webkit-calendar-picker-indicator,
-[data-theme='dark'] input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+[data-theme='dark'] input[type="date"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator,
+[data-theme='dark'] input[type="datetime-local"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator {
   filter: brightness(0) invert(1) !important;
   cursor: pointer;
   opacity: 0.95 !important;
 }
 
-[data-theme='dark'] input[type="date"]::-webkit-calendar-picker-indicator:hover,
-[data-theme='dark'] input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
+[data-theme='dark'] input[type="date"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator:hover,
+[data-theme='dark'] input[type="datetime-local"]:not(.cobnb-date-input)::-webkit-calendar-picker-indicator:hover {
   opacity: 1 !important;
+}
+
+:root input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator,
+[data-theme='light'] input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator,
+[data-theme='dark'] input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator,
+[data-theme='dark'] input[type="date"].cobnb-date-input::-webkit-calendar-picker-indicator:hover {
+  opacity: 0 !important;
+  filter: none !important;
+  background: transparent !important;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
 }
 
 * {

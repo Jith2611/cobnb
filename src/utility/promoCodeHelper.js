@@ -32,10 +32,19 @@ export function validateAndCalculatePromo({
   subtotal = 0,
   currencySign = 'RM',
   hotelName = '',
+  buildingId = '',
+  roomTypeMappingId = '',
+  roomTypeNames = [],
   todayStr = getMalaysiaTodayYMD()
 }) {
   if (!match) {
     return { valid: false, error: 'Invalid coupon code. Please verify and try again.' };
+  }
+
+  // 0. Active Status Validation
+  const statusStr = String(match.Status ?? '').trim().toLowerCase();
+  if (statusStr !== 'active') {
+    return { valid: false, error: 'This promo code is currently inactive.' };
   }
 
   const normalizedCode = String(match.Promo_Code || code || '').trim();
@@ -43,11 +52,19 @@ export function validateAndCalculatePromo({
   const parsedRooms = Math.max(1, parseInt(numRooms, 10) || 1);
   const numericSubtotal = Math.max(0, parseFloat(subtotal) || 0);
 
-  // 1. Expiration & Start Dates Check (DateExpired, From_Date, To_Date)
-  const expiry = String(match.DateExpired || match.To_Date || '').trim();
-  if (expiry && todayStr > expiry) {
-    return { valid: false, error: `This promo code expired on ${expiry}.` };
+  // 1. Expiration & Start Dates Check (From_Date, To_Date, DateExpired)
+  const toDate = String(match.To_Date || '').trim();
+  const dateExpired = String(match.DateExpired || '').trim();
+  if (toDate && todayStr > toDate) {
+    return { valid: false, error: `This promo code expired on ${toDate}.` };
   }
+  if (dateExpired && todayStr > dateExpired) {
+    return { valid: false, error: `This promo code expired on ${dateExpired}.` };
+  }
+  const expiry = toDate && dateExpired
+    ? (toDate < dateExpired ? toDate : dateExpired)
+    : (toDate || dateExpired);
+
   const fromDate = String(match.From_Date || '').trim();
   if (fromDate && todayStr < fromDate) {
     return { valid: false, error: `This promo code is only valid starting from ${fromDate}.` };
@@ -89,20 +106,65 @@ export function validateAndCalculatePromo({
     }
   }
 
-  // 3. Property / Building Validation
-  if (Array.isArray(match.Building_Name) && match.Building_Name.length > 0 && hotelName) {
-    const matchesBuilding = match.Building_Name.some(b => {
-      const bName = typeof b === 'object' ? b.display_value : String(b);
-      return bName && (hotelName.toLowerCase().includes(bName.toLowerCase()) || bName.toLowerCase().includes(hotelName.toLowerCase()));
+  // 3. Property / Building Validation (by Zoho Building ID first, then exact Building_Name)
+  const buildingList = Array.isArray(match.Building_Name)
+    ? match.Building_Name
+    : (match.Building_Name && typeof match.Building_Name === 'object' ? [match.Building_Name] : []);
+
+  const normalizedBuildingId = String(buildingId || '').trim();
+  const normalizedHotelName = String(hotelName || '').trim().toLowerCase();
+
+  if (buildingList.length > 0 && (normalizedBuildingId || normalizedHotelName)) {
+    const matchesBuilding = buildingList.some(b => {
+      const bId = b && typeof b === 'object' ? String(b.ID || '').trim() : '';
+      const bName = (b && typeof b === 'object' ? b.display_value : String(b || '')).trim();
+      if (normalizedBuildingId && bId) {
+        return bId === normalizedBuildingId;
+      }
+      return Boolean(bName && normalizedHotelName && bName.toLowerCase() === normalizedHotelName);
     });
     if (!matchesBuilding) {
-      const validBuildings = match.Building_Name.map(b => (typeof b === 'object' ? b.display_value : b)).join(', ');
+      const validBuildings = buildingList
+        .map(b => (b && typeof b === 'object' ? b.display_value : String(b || '')).trim())
+        .filter(Boolean)
+        .join(', ');
       return {
         valid: false,
         error: `This promo code is only valid for: ${validBuildings}.`
       };
     }
   }
+
+  // 4. Room Type Mapping Validation (Ezee_Room_Type_Mapping)
+  const roomMappingList = Array.isArray(match.Ezee_Room_Type_Mapping)
+    ? match.Ezee_Room_Type_Mapping
+    : (match.Ezee_Room_Type_Mapping && typeof match.Ezee_Room_Type_Mapping === 'object'
+      ? [match.Ezee_Room_Type_Mapping]
+      : []);
+
+  const normalizedRoomMappingId = String(roomTypeMappingId || '').trim();
+  const normalizedRoomNames = (Array.isArray(roomTypeNames) ? roomTypeNames : [])
+    .map(n => String(n || '').trim().toLowerCase())
+    .filter(Boolean);
+
+  if (roomMappingList.length > 0 && (normalizedRoomMappingId || normalizedRoomNames.length > 0)) {
+    const matchesRoom = roomMappingList.some(m => {
+      const mId = m && typeof m === 'object' ? String(m.ID || '').trim() : '';
+      const mName = (m && typeof m === 'object' ? m.display_value : String(m || '')).trim().toLowerCase();
+      if (normalizedRoomMappingId && mId && mId === normalizedRoomMappingId) {
+        return true;
+      }
+      return Boolean(mName && normalizedRoomNames.includes(mName));
+    });
+    if (!matchesRoom) {
+      return {
+        valid: false,
+        error: 'This promo code is not valid for the selected room type.'
+      };
+    }
+  }
+
+  const oneTimeUsable = String(match.One_Time_Usable ?? '').trim().toLowerCase() === 'true' || match.One_Time_Usable === true;
 
   // 4. Discount Calculation across all 5 Promotion Types
   const rawType = String(match.Promotion_Type1 || '').trim();
@@ -168,7 +230,55 @@ export function validateAndCalculatePromo({
       fromDate,
       minNights: Number.isFinite(minNights) && minNights > 0 ? minNights : null,
       maxNights: Number.isFinite(maxNights) && maxNights > 0 ? maxNights : null,
+      oneTimeUsable,
       fullPromo: match
     }
   };
+}
+
+/**
+ * Check Zoho All_Promocode_Usage report to verify whether an email has already
+ * availed a one-time usable promo code (case-insensitive email & code match).
+ */
+export async function checkPromoAlreadyAvailed({ zohoAxios, email, code }) {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  const normalizedCode = String(code || '').trim().toUpperCase();
+  if (!normalizedEmail || !normalizedCode) {
+    return { alreadyAvailed: false };
+  }
+
+  const safeCode = normalizedCode.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const criteria = `(Promocode == "${safeCode}")`;
+  const pageSize = 200;
+  let from = 1;
+
+  while (true) {
+    try {
+      const url = `/zoho-api/api/v2/brandontan18/housekeeping-system/report/All_Promocode_Usage?criteria=${encodeURIComponent(criteria)}&from=${from}&limit=${pageSize}`;
+      const res = await zohoAxios.get(url);
+      if (res?.data?.code === 3100) {
+        return { alreadyAvailed: false };
+      }
+      const records = Array.isArray(res?.data?.data) ? res.data.data : [];
+      const found = records.find(r =>
+        String(r?.Email || '').trim().toLowerCase() === normalizedEmail &&
+        String(r?.Promocode || '').trim().toUpperCase() === normalizedCode
+      );
+      if (found) {
+        return { alreadyAvailed: true, record: found };
+      }
+      if (records.length < pageSize) {
+        return { alreadyAvailed: false };
+      }
+      from += pageSize;
+    } catch (err) {
+      const status = err?.response?.status;
+      const zohoCode = err?.response?.data?.code;
+      // Zoho Creator returns HTTP 404 with code 3100 when no matching records exist
+      if (status === 404 || zohoCode === 3100) {
+        return { alreadyAvailed: false };
+      }
+      throw err;
+    }
+  }
 }
