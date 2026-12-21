@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import zohoAxios from '../../../utility/axiosInstance';
 import { useDispatch } from 'react-redux';
 import { useNavigate } from 'react-router-dom';
-import { Home, FileText, ExternalLink, RefreshCw, Star, Building, MapPin, ChevronRight, ArrowRight } from 'lucide-react';
+import { Home, FileText, ExternalLink, RefreshCw, Star, Building, MapPin, ChevronRight, ArrowRight, Gift } from 'lucide-react';
 import { getData } from '../../../utility/LocalStorageService';
 import { fetchRefreshToken } from '../../../helper';
 import { setIsOwner } from '../../../redux/actions';
@@ -194,7 +194,10 @@ const OwnerDashboard = () => {
             </div>
           ) : properties.length > 0 ? (
             <div className="property-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(350px, 1fr))', gap: '32px' }}>
-              {properties.map((item, index) => (
+              {properties.map((item, index) => {
+                const isFreeStayActive = String(item?.Owners_Free_Stay_Active ?? '').trim().toLowerCase() === 'true';
+
+                return (
                 <div key={index} className="property-card hover-lift" style={{ backgroundColor: 'var(--color-secondary)', borderRadius: 'var(--radius-sm)', overflow: 'hidden', boxShadow: 'var(--shadow-sm)', display: 'flex', flexDirection: 'column' }}>
                   
                   <div style={{ padding: '24px', flex: 1 }}>
@@ -227,23 +230,37 @@ const OwnerDashboard = () => {
 
                   <div style={{ display: 'flex', borderTop: '1px solid var(--color-border)' }}>
                     <button 
+                      type="button"
                       className="hover-lift"
                       onClick={() => handleOpenAirbnb(item?.Airbnb_URL_Link?.url)}
                       disabled={!item?.Airbnb_URL_Link?.url}
-                      style={{ flex: 1, padding: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', borderRight: '1px solid var(--color-border)', backgroundColor: 'transparent', color: 'var(--color-primary)', fontSize: '13px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '1px', opacity: !item?.Airbnb_URL_Link?.url ? 0.5 : 1 }}
+                      style={{ flex: 1, padding: '16px 10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', borderRight: '1px solid var(--color-border)', backgroundColor: 'transparent', color: 'var(--color-primary)', fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.8px', whiteSpace: 'nowrap', opacity: !item?.Airbnb_URL_Link?.url ? 0.5 : 1 }}
                     >
                       <ExternalLink size={16} /> Airbnb
                     </button>
                     <button 
+                      type="button"
                       className="hover-lift"
                       onClick={() => navigate('/generate-statement', { state: { item, role: 1 } })}
-                      style={{ flex: 1, padding: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', backgroundColor: 'transparent', color: 'var(--color-primary)', fontSize: '13px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '1px' }}
+                      style={{ flex: 1, padding: '16px 10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', borderRight: isFreeStayActive ? '1px solid var(--color-border)' : 'none', backgroundColor: 'transparent', color: 'var(--color-primary)', fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.8px', whiteSpace: 'nowrap' }}
                     >
                       <FileText size={16} /> Statement
                     </button>
+                    {isFreeStayActive && (
+                      <button
+                        type="button"
+                        className="hover-lift"
+                        title="Free Stay"
+                        onClick={() => navigate('/owner-free-stay', { state: { item } })}
+                        style={{ flex: 1, padding: '16px 10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', backgroundColor: 'transparent', color: 'var(--color-accent)', fontSize: '12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.8px', whiteSpace: 'nowrap' }}
+                      >
+                        <Gift size={16} /> Free Stay
+                      </button>
+                    )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div style={{ padding: '80px 20px', textAlign: 'center', backgroundColor: 'var(--color-secondary)', borderRadius: 'var(--radius-sm)', boxShadow: 'var(--shadow-sm)' }}>

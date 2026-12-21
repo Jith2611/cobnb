@@ -26,6 +26,8 @@ import HotelCheckout from './components/Home/Dashboards/HotelCheckout';
 import HotelBookings from './components/Home/Dashboards/HotelBookings';
 import PaymentReturn from './components/Home/Dashboards/PaymentReturn';
 import BookingConfirmation from './components/Home/Dashboards/BookingConfirmation';
+import OwnerFreeStay from './components/Home/Dashboards/OwnerFreeStay';
+import OwnerFreeStayConfirm from './components/Home/Dashboards/OwnerFreeStayConfirm';
 import InstallPrompt from './components/Common/InstallPrompt';
 import './App.css';
 
@@ -82,6 +84,8 @@ function App() {
         <Route path="/hotel-bookings" element={<DashboardRoute><HotelBookings /></DashboardRoute>} />
         <Route path="/payment-return" element={<DashboardRoute><PaymentReturn /></DashboardRoute>} />
         <Route path="/booking-confirmation" element={<DashboardRoute><BookingConfirmation /></DashboardRoute>} />
+        <Route path="/owner-free-stay" element={<DashboardRoute><OwnerFreeStay /></DashboardRoute>} />
+        <Route path="/owner-free-stay-confirm" element={<DashboardRoute><OwnerFreeStayConfirm /></DashboardRoute>} />
       </Routes>
       <InstallPrompt />
     </>
